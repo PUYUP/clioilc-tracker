@@ -25,6 +25,8 @@ use std::collections::{BTreeMap, HashMap};
 
 /// An item without edits ends after this long without activity.
 const IDLE_CLOSE_SECS: i64 = 2 * 3600;
+/// Uncommitted edits carrying over a pause are capped at this long idle.
+const MAX_PENDING_SECS: i64 = 7 * 24 * 3600;
 /// Gaps longer than this inside an item are recorded as pauses.
 const PAUSE_SECS: i64 = 24 * 3600;
 /// Gaps longer than this do not count as active time (same as the Digest).
@@ -50,6 +52,9 @@ pub struct WorkItem {
     #[serde(skip)]
     pub id: String,
     pub project_id: String,
+    /// The reader/runtime that did the work, e.g. "claude", "devin", "amp".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
     /// First line of the opening prompt.
     pub title: Option<String>,
     pub branch: Option<String>,
@@ -121,6 +126,7 @@ enum Event {
         session: String,
         text: String,
         branch: Option<String>,
+        tool: Option<String>,
     },
     Tool {
         session: String,
@@ -131,6 +137,7 @@ enum Event {
         commits: Vec<Commit>,
         prs: Vec<String>,
         branch: Option<String>,
+        tool: Option<String>,
     },
     Message {
         session: String,
@@ -149,11 +156,12 @@ struct Building {
 }
 
 impl Building {
-    fn new(id: String, project: &str, ts: i64, branch: Option<String>) -> Self {
+    fn new(id: String, project: &str, ts: i64, branch: Option<String>, tool: Option<String>) -> Self {
         Building {
             item: WorkItem {
                 id,
                 project_id: project.to_string(),
+                tool,
                 title: None,
                 branch,
                 state: "open",
@@ -273,9 +281,9 @@ fn build(
     let mut out = Vec::new();
     for (project, events) in projects {
         let mut items: Vec<Building> = Vec::new();
-        // Open item per branch (None = branch unknown), and the item the
+        // Open item per (tool, branch) (None = unknown), and the item the
         // latest prompt went to (tool calls and replies belong to it).
-        let mut open: HashMap<Option<String>, usize> = HashMap::new();
+        let mut open: HashMap<(Option<String>, Option<String>), usize> = HashMap::new();
         let mut current: Option<usize> = None;
         for (ts, event) in events {
             match event {
@@ -284,10 +292,16 @@ fn build(
                     session,
                     text,
                     branch,
+                    tool,
                 } => {
-                    let continue_with = open.get(&branch).copied().filter(|&i| {
+                    let key = (tool.clone(), branch.clone());
+                    let continue_with = open.get(&key).copied().filter(|&i| {
                         let b = &mut items[i];
                         if !b.is_open() {
+                            return false;
+                        }
+                        if ts - b.last > MAX_PENDING_SECS {
+                            b.close("idle");
                             return false;
                         }
                         if b.item.pending_edits {
@@ -306,14 +320,24 @@ fn build(
                     let i = match continue_with {
                         Some(i) => i,
                         None => {
-                            items.push(Building::new(item_id(&id), &project, ts, branch.clone()));
-                            open.insert(branch, items.len() - 1);
-                            items.len() - 1
+                            items.push(Building::new(
+                                item_id(&id),
+                                &project,
+                                ts,
+                                branch.clone(),
+                                tool.clone(),
+                            ));
+                            let idx = items.len() - 1;
+                            open.insert(key, idx);
+                            idx
                         }
                     };
                     let b = &mut items[i];
                     b.touch(ts, &session);
                     b.item.prompts += 1;
+                    if b.item.tool.is_none() {
+                        b.item.tool = tool.clone();
+                    }
                     if b.item.title.is_none() {
                         b.item.title = title(&text);
                     }
@@ -328,6 +352,7 @@ fn build(
                     commits,
                     prs,
                     branch,
+                    tool,
                 } => {
                     let i = match current {
                         Some(i) => i,
@@ -335,14 +360,24 @@ fn build(
                             // Actions before any prompt (a log that starts
                             // mid-session): an untitled item.
                             let id = item_id(&format!("{project}:{ts}"));
-                            items.push(Building::new(id, &project, ts, branch.clone()));
-                            open.insert(branch.clone(), items.len() - 1);
-                            current = Some(items.len() - 1);
-                            items.len() - 1
+                            items.push(Building::new(
+                                id,
+                                &project,
+                                ts,
+                                branch.clone(),
+                                tool.clone(),
+                            ));
+                            let idx = items.len() - 1;
+                            open.insert((tool.clone(), branch.clone()), idx);
+                            current = Some(idx);
+                            idx
                         }
                     };
                     let b = &mut items[i];
                     b.touch(ts, &session);
+                    if b.item.tool.is_none() {
+                        b.item.tool = tool.clone();
+                    }
                     if b.item.branch.is_none() {
                         b.item.branch = branch.clone();
                     }
@@ -722,8 +757,10 @@ impl UsageDb {
         let conn = self.conn();
         let mut projects: BTreeMap<String, Vec<(i64, Event, u8)>> = BTreeMap::new();
         let mut stmt = conn.prepare(
-            "SELECT id, project_id, session_id, ts, text, branch FROM private_prompts
-             WHERE is_subagent = 0",
+            "SELECT p.id, p.project_id, p.session_id, p.ts, p.text, p.branch,
+                    (SELECT m.tool FROM messages m WHERE m.session_id = p.session_id LIMIT 1)
+             FROM private_prompts p
+             WHERE p.is_subagent = 0",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
@@ -733,10 +770,11 @@ impl UsageDb {
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
                 r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<String>>(6)?,
             ))
         })?;
         for row in rows {
-            let (id, project, session, ts, text, branch) = row?;
+            let (id, project, session, ts, text, branch, tool) = row?;
             let Some(ts) = epoch(&ts) else { continue };
             projects.entry(project).or_default().push((
                 ts,
@@ -745,13 +783,14 @@ impl UsageDb {
                     session,
                     text,
                     branch,
+                    tool,
                 },
                 0,
             ));
         }
         let mut stmt = conn.prepare(
             "SELECT m.project_id, m.session_id, p.ts, p.full_name, p.summary, t.status,
-                    p.error, p.commits, p.prs, p.branch
+                    p.error, p.commits, p.prs, p.branch, m.tool
              FROM private_tool_calls p
              JOIN tool_calls t ON t.id = p.id
              JOIN messages m ON m.id = t.message_id
@@ -769,10 +808,12 @@ impl UsageDb {
                 r.get::<_, Option<String>>(7)?,
                 r.get::<_, Option<String>>(8)?,
                 r.get::<_, Option<String>>(9)?,
+                r.get::<_, Option<String>>(10)?,
             ))
         })?;
         for row in rows {
-            let (project, session, ts, name, summary, status, error, commits, prs, branch) = row?;
+            let (project, session, ts, name, summary, status, error, commits, prs, branch, tool) =
+                row?;
             let Some(ts) = epoch(&ts) else { continue };
             projects.entry(project).or_default().push((
                 ts,
@@ -789,6 +830,7 @@ impl UsageDb {
                         .and_then(|s| serde_json::from_str(&s).ok())
                         .unwrap_or_default(),
                     branch,
+                    tool,
                 },
                 1,
             ));
@@ -932,6 +974,7 @@ mod tests {
             session: "s1".into(),
             text: format!("{id} please\nmore"),
             branch: branch.map(Into::into),
+            tool: None,
         }
     }
 
@@ -958,6 +1001,7 @@ mod tests {
                 .collect(),
             prs: Vec::new(),
             branch: None,
+            tool: None,
         }
     }
 
@@ -1059,6 +1103,7 @@ mod tests {
             commits: Vec::new(),
             prs: Vec::new(),
             branch: None,
+            tool: None,
         };
         let got = items(vec![
             (0, prompt("p1", Some("fix/x"))),
@@ -1171,6 +1216,7 @@ mod tests {
                     session: "s1".into(),
                     text: "ya lanjut".into(),
                     branch: None,
+                    tool: None,
                 },
             ),
             (60, tool("Edit", "/r/a.rs", &[])),
@@ -1276,5 +1322,66 @@ mod tests {
             None
         );
         assert_ne!(fingerprint("a failed"), fingerprint("b failed"));
+    }
+
+    #[test]
+    fn prompts_from_different_tools_start_separate_work_items() {
+        let got = items(vec![
+            (
+                0,
+                Event::Prompt {
+                    id: "p1".into(),
+                    session: "s-devin".into(),
+                    text: "devin audit log".into(),
+                    branch: Some("main".into()),
+                    tool: Some("devin".into()),
+                },
+            ),
+            (
+                60,
+                Event::Tool {
+                    session: "s-devin".into(),
+                    name: "Edit".into(),
+                    summary: "audit.go".into(),
+                    status: Some("ok".into()),
+                    error: None,
+                    commits: Vec::new(),
+                    prs: Vec::new(),
+                    branch: Some("main".into()),
+                    tool: Some("devin".into()),
+                },
+            ),
+            (
+                120,
+                Event::Prompt {
+                    id: "p2".into(),
+                    session: "s-amp".into(),
+                    text: "amp prompt".into(),
+                    branch: Some("main".into()),
+                    tool: Some("amp".into()),
+                },
+            ),
+        ]);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].tool.as_deref(), Some("devin"));
+        assert_eq!(got[0].prompts, 1);
+        assert_eq!(got[0].files.len(), 1);
+        assert_eq!(got[1].tool.as_deref(), Some("amp"));
+        assert_eq!(got[1].prompts, 1);
+        assert_eq!(got[1].files.len(), 0);
+    }
+
+    #[test]
+    fn pending_edits_expire_after_max_pending_secs() {
+        let got = items(vec![
+            (0, prompt("p1", None)),
+            (60, tool("Edit", "foo.rs", &[])),
+            // 8 days later, same tool/branch
+            (8 * DAY, prompt("p2", None)),
+        ]);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].state, "closed");
+        assert_eq!(got[0].closed_by, Some("idle"));
+        assert_eq!(got[1].state, "open");
     }
 }
