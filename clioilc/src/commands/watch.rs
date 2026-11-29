@@ -150,14 +150,19 @@ fn spawn_database_poll(store: Store, name: &'static str, path: PathBuf, stop: &'
         let mut last_error: Option<String> = None;
         while !stop.load(Ordering::SeqCst) {
             // The database and its WAL: either changes when Devin writes.
-            let stamp: Vec<_> = ["", "-wal"]
-                .iter()
-                .map(|ext| {
-                    let mut p = path.clone().into_os_string();
-                    p.push(ext);
-                    std::fs::metadata(p).and_then(|m| m.modified()).ok()
-                })
-                .collect();
+            // For Amp, poll_stamp monitors history.jsonl and newest log file.
+            let stamp: Vec<_> = if name == "amp" {
+                clioilc_amp::poll_stamp()
+            } else {
+                ["", "-wal"]
+                    .iter()
+                    .map(|ext| {
+                        let mut p = path.clone().into_os_string();
+                        p.push(ext);
+                        std::fs::metadata(p).and_then(|m| m.modified()).ok()
+                    })
+                    .collect()
+            };
             if seen.as_ref() != Some(&stamp) {
                 match super::usage::pull_database(&mut db, reader.as_ref(), source, &path, false) {
                     Ok(n) => {

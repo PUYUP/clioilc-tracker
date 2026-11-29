@@ -1,0 +1,12 @@
+[package]
+name = "clioilc-amp"
+version.workspace = true
+edition.workspace = true
+description = "clioilc reader for Ampcode thread exports in ~/.clioilc/amp/threads"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+clioilc-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true

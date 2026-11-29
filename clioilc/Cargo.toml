@@ -9,6 +9,7 @@ clioilc-claude = { path = "../readers/claude" }
 clioilc-gemini = { path = "../readers/gemini" }
 clioilc-devin = { path = "../readers/devin" }
 clioilc-antigravity = { path = "../readers/antigravity" }
+clioilc-amp = { path = "../readers/amp" }
 anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true
