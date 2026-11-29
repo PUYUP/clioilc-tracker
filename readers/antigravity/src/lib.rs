@@ -234,6 +234,15 @@ fn read_conversation(
                             });
                         }
                     }
+                    if let Some(text) = f20.string(1).or_else(|| f20.string(8)) {
+                        let t = text.trim();
+                        if !t.is_empty() {
+                            blocks.push(TextBlock {
+                                kind: TextKind::Text,
+                                text: t.to_string(),
+                            });
+                        }
+                    }
 
                     // Tool calls in response
                     let mut tool_calls = Vec::new();
@@ -595,10 +604,16 @@ mod tests {
                 cache_write_1h: None,
             },
             speed: None,
-            blocks: vec![TextBlock {
-                kind: TextKind::Thinking,
-                text: "periksa database".into(),
-            }],
+            blocks: vec![
+                TextBlock {
+                    kind: TextKind::Thinking,
+                    text: "periksa database".into(),
+                },
+                TextBlock {
+                    kind: TextKind::Text,
+                    text: "hasil analisis log".into(),
+                },
+            ],
             tool_calls: vec![ToolCall {
                 id: "call_1".into(),
                 name: "Bash".into(),
