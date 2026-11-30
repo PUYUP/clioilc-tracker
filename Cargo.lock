@@ -359,6 +359,7 @@ dependencies = [
  "clioilc-amp",
  "clioilc-antigravity",
  "clioilc-claude",
+ "clioilc-cline",
  "clioilc-core",
  "clioilc-devin",
  "clioilc-gemini",
@@ -405,6 +406,18 @@ dependencies = [
  "chrono",
  "clioilc-core",
  "memchr",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "clioilc-cline"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clioilc-core",
+ "rusqlite",
  "serde",
  "serde_json",
 ]

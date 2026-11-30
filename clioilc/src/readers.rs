@@ -9,6 +9,7 @@ pub fn all() -> Vec<Box<dyn Reader>> {
         Box::new(clioilc_devin::DevinReader),
         Box::new(clioilc_antigravity::AntigravityReader),
         Box::new(clioilc_amp::AmpReader),
+        Box::new(clioilc_cline::ClineReader),
         // clioilc-add-mod:insert-here
     ]
 }
