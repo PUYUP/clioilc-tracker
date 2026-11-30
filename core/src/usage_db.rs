@@ -490,7 +490,8 @@ impl UsageDb {
             let mut stmt = self.conn.prepare(
                 "SELECT p.id, p.ts, p.result_ts, p.git_dirs, p.commits, t.status, p.printed
                  FROM private_tool_calls p JOIN tool_calls t ON t.id = p.id
-                 WHERE p.git_dirs IS NOT NULL AND p.commits_checked = 0
+                 WHERE (p.git_dirs IS NOT NULL OR p.commits IS NOT NULL)
+                   AND p.commits_checked = 0
                    AND t.status IS NOT NULL",
             )?;
             let rows = stmt.query_map([], |r| {
@@ -515,9 +516,33 @@ impl UsageDb {
         for (id, ts, result_ts, dirs, current, status, printed) in pending {
             // What the output printed, not an earlier lookup: that may be redone.
             let printed = parse_commits(printed);
+            let mut dirs: Vec<String> = dirs
+                .as_deref()
+                .and_then(|d| serde_json::from_str(d).ok())
+                .unwrap_or_default();
+
+            // If dirs is empty but we have printed commits, look for repos from other tool calls in the same message
+            if dirs.is_empty() && !printed.is_empty() {
+                if let Ok(mut stmt) = self.conn.prepare(
+                    "SELECT p2.summary FROM private_tool_calls p2
+                     JOIN tool_calls t2 ON t2.id = p2.id
+                     WHERE t2.message_id = (SELECT message_id FROM tool_calls WHERE id = ?1)
+                       AND p2.summary IS NOT NULL",
+                ) {
+                    if let Ok(rows) = stmt.query_map([&id], |r| r.get::<_, String>(0)) {
+                        for path in rows.flatten() {
+                            if let Some(repo) = crate::journal::repo_of(&path) {
+                                if !dirs.contains(&repo) {
+                                    dirs.push(repo);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             let commits = match (status.as_deref(), epoch(&ts)) {
                 (Some("ok"), Some(from)) => {
-                    let dirs: Vec<String> = serde_json::from_str(&dirs).unwrap_or_default();
                     let to = epoch(&result_ts).unwrap_or(from + 600);
                     crate::git::resolve(&printed, &dirs, from, to)
                 }
@@ -1358,7 +1383,7 @@ type PendingCommits = (
     String,
     Option<String>,
     Option<String>,
-    String,
+    Option<String>,
     Option<String>,
     Option<String>,
     Option<String>,

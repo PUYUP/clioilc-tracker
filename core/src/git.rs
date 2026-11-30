@@ -91,11 +91,23 @@ fn numstat(dir: &str, hash: &str) -> Option<(u32, u32, u32, Vec<FileChange>)> {
     Some((files, ins, del, changes))
 }
 
-fn with_stats(mut c: Commit, dir: &str) -> Commit {
+/// Complete a commit with diff statistics (`files`, `insertions`, `deletions`,
+/// `changes`) and repository root from `dir`.
+pub fn with_stats(mut c: Commit, dir: &str) -> Commit {
+    let spec = format!("{}^{{commit}}", c.hash);
+    if let Some(full) = git(dir, &["rev-parse", "--verify", "--quiet", &spec]) {
+        c.hash = full;
+    }
     if let Some((files, ins, del, changes)) = numstat(dir, &c.hash) {
         (c.files, c.insertions, c.deletions) = (Some(files), Some(ins), Some(del));
         c.changes = changes;
         c.root = git(dir, &["rev-parse", "--show-toplevel"]);
+    }
+    if c.remote.is_none() {
+        c.remote = remote_url(dir).and_then(|r| normalize_remote(&r));
+    }
+    if c.branch.is_none() {
+        c.branch = branch_of(dir, &c.hash);
     }
     c
 }

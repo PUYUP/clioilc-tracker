@@ -95,9 +95,10 @@ impl DatabaseSource for AntigravityReader {
         for item in rows {
             let (conv_id, workspace_uris, mod_ts) = item?;
             let project = parse_project_name(&workspace_uris);
+            let cwd = parse_workspace_dir(&workspace_uris);
             let conv_path = convs_dir.join(format!("{conv_id}.db"));
             if conv_path.is_file() {
-                if let Err(e) = read_conversation(&conv_path, &conv_id, project.as_deref(), out) {
+                if let Err(e) = read_conversation(&conv_path, &conv_id, project.as_deref(), cwd.as_deref(), out) {
                     eprintln!(
                         "[antigravity] error reading conversation {}: {e:#}",
                         conv_path.display()
@@ -111,6 +112,18 @@ impl DatabaseSource for AntigravityReader {
 
         Ok(new_cursor)
     }
+}
+
+/// Extract workspace directory path from workspace URIs JSON (e.g. `["file:///path/to/project"]`).
+pub fn parse_workspace_dir(uris_json: &str) -> Option<String> {
+    let parsed: Value = serde_json::from_str(uris_json).ok()?;
+    let uri = parsed.as_array()?.first()?.as_str()?;
+    let path = uri.strip_prefix("file://").unwrap_or(uri);
+    let cleaned = path.trim_end_matches('/');
+    if cleaned.is_empty() {
+        return None;
+    }
+    Some(cleaned.to_string())
 }
 
 /// Convert workspace URIs JSON (e.g. `["file:///path/to/project"]`) to canonical project name.
@@ -141,6 +154,7 @@ fn read_conversation(
     path: &Path,
     conv_id: &str,
     project: Option<&str>,
+    cwd: Option<&str>,
     out: &mut dyn FnMut(Option<&str>, Record),
 ) -> Result<()> {
     let conn = Connection::open_with_flags(
@@ -252,7 +266,7 @@ fn read_conversation(
                         let raw_name = call_msg.string(2).unwrap_or_default();
                         let args_str = call_msg.string(3).unwrap_or("{}");
                         if !cid.is_empty() {
-                            let (c_name, summary, git_dirs) = parse_tool_call(raw_name, args_str);
+                            let (c_name, summary, git_dirs) = parse_tool_call(raw_name, args_str, cwd);
                             tool_calls.push(ToolCall {
                                 id: cid.to_string(),
                                 name: c_name,
@@ -361,7 +375,7 @@ fn read_conversation(
 }
 
 /// Map Antigravity tool name and arguments to canonical name, summary, and git dirs.
-pub fn parse_tool_call(name: &str, args_json: &str) -> (String, String, Vec<String>) {
+pub fn parse_tool_call(name: &str, args_json: &str, cwd: Option<&str>) -> (String, String, Vec<String>) {
     let args: Value = serde_json::from_str(args_json).unwrap_or(Value::Null);
     let s = |k: &str| args[k].as_str().map(str::trim).filter(|v| !v.is_empty());
 
@@ -373,7 +387,7 @@ pub fn parse_tool_call(name: &str, args_json: &str) -> (String, String, Vec<Stri
             let sum = s("toolSummary")
                 .map(|ts| format!("{ts}: {cmd}"))
                 .unwrap_or_else(|| cmd.to_string());
-            let dirs = git::commit_dirs(&cmd, None);
+            let dirs = git::commit_dirs(&cmd, cwd);
             ("Bash", sum, dirs)
         }
         "read_file" => ("Read", s("Path").or_else(|| s("path")).unwrap_or_default().to_string(), Vec::new()),
@@ -559,16 +573,26 @@ mod tests {
         let (name, sum, dirs) = parse_tool_call(
             "run_command",
             r#"{"CommandLine":"cd /repo && git commit -m init","toolSummary":"Commit files"}"#,
+            None,
         );
         assert_eq!(name, "Bash");
         assert_eq!(sum, "Commit files: cd /repo && git commit -m init");
         assert_eq!(dirs, vec!["/repo"]);
 
-        let (name, sum, _) = parse_tool_call("read_file", r#"{"Path":"/src/main.rs"}"#);
+        let (name, sum, dirs) = parse_tool_call(
+            "run_command",
+            r#"{"CommandLine":"cd backend && git commit -m init","toolSummary":"Commit files"}"#,
+            Some("/Volumes/SSD1/Private/clioilc"),
+        );
+        assert_eq!(name, "Bash");
+        assert_eq!(sum, "Commit files: cd backend && git commit -m init");
+        assert_eq!(dirs, vec!["/Volumes/SSD1/Private/clioilc/backend"]);
+
+        let (name, sum, _) = parse_tool_call("read_file", r#"{"Path":"/src/main.rs"}"#, None);
         assert_eq!(name, "Read");
         assert_eq!(sum, "/src/main.rs");
 
-        let (name, _, _) = parse_tool_call("mcp__github__get_repo", r#"{}"#);
+        let (name, _, _) = parse_tool_call("mcp__github__get_repo", r#"{}"#, None);
         assert_eq!(name, "mcp");
     }
 

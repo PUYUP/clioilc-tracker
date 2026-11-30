@@ -894,6 +894,30 @@ fn git_in(repo: &str, args: &[&str]) -> Option<String> {
 ///   New commits on its branch -> done outside; edited files clean and no
 ///   new commits -> discarded.
 fn check_repository(item: &mut WorkItem, now: i64) {
+    // Enrich any commits that are missing diff statistics (+ins/-del) or repository root
+    for c in item.commits.iter_mut() {
+        if c.insertions.is_none() || c.root.is_none() {
+            let mut target_repo = None;
+            for f in &item.files {
+                if let Some(repo) = repo_of(&f.path) {
+                    let spec = format!("{}^{{commit}}", c.hash);
+                    if git_in(&repo, &["rev-parse", "--verify", "--quiet", &spec]).is_some() {
+                        target_repo = Some(repo);
+                        break;
+                    }
+                }
+            }
+            if target_repo.is_none() {
+                target_repo = c.root.clone().or_else(|| {
+                    item.files.iter().find_map(|f| repo_of(&f.path))
+                });
+            }
+            if let Some(repo) = target_repo {
+                *c = crate::git::with_stats(c.clone(), &repo);
+            }
+        }
+    }
+
     let Some(last) = epoch(&item.last_activity) else {
         return;
     };
@@ -944,7 +968,7 @@ fn check_repository(item: &mut WorkItem, now: i64) {
 }
 
 /// The repository a file belongs to, if it still exists on this machine.
-fn repo_of(path: &str) -> Option<String> {
+pub(crate) fn repo_of(path: &str) -> Option<String> {
     let p = std::path::Path::new(path);
     let mut dir = p.parent()?;
     while !dir.exists() {
@@ -1282,6 +1306,85 @@ mod tests {
         run(&repo, &["push", "-q", "origin", "main"]);
         check_repository(&mut w, now);
         assert!(w.pushed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enriches_commits_missing_stats_from_repository() {
+        let dir = std::env::temp_dir().join(format!("clioilc-enrich-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run = |d: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(d)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run(&repo, &["init", "-q", "-b", "main"]);
+        let file = repo.join("test.txt");
+        std::fs::write(&file, "hello\nworld\n").unwrap();
+        run(&repo, &["add", "test.txt"]);
+        run(
+            &repo,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "-m",
+                "add test file",
+            ],
+        );
+        let hash = run(&repo, &["rev-parse", "HEAD"]);
+
+        // Commit with no insertions/deletions, only hash and subject
+        let mut w = items(vec![
+            (0, prompt("a", Some("main"))),
+            (
+                30,
+                Event::Tool {
+                    session: "s1".into(),
+                    name: "Edit".into(),
+                    summary: file.to_str().unwrap().into(),
+                    status: Some("ok".into()),
+                    error: None,
+                    commits: Vec::new(),
+                    prs: Vec::new(),
+                    branch: None,
+                    tool: None,
+                },
+            ),
+            (
+                60,
+                tool("Bash", "git commit -m 'add test file'", &[&hash]),
+            ),
+        ])
+        .remove(0);
+
+        assert!(w.commits[0].insertions.is_none());
+        assert_eq!(w.commits[0].changes.len(), 0);
+
+        check_repository(&mut w, 120);
+
+        // check_repository should automatically enrich the commit with stats!
+        assert_eq!(w.commits[0].insertions, Some(2));
+        assert_eq!(w.commits[0].deletions, Some(0));
+        assert_eq!(w.commits[0].files, Some(1));
+        assert_eq!(w.commits[0].changes.len(), 1);
+        assert_eq!(w.commits[0].changes[0].path, "test.txt");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
