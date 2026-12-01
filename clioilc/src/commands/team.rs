@@ -466,10 +466,12 @@ fn upload(
         let mut records = Vec::with_capacity(chunk.len());
         for (c, plain, _) in chunk {
             let ctx = v2::ctx_team(proj.id, proj.version, me, c.kind, &c.id);
-            records.push(json!({
+            let mut row = json!({
                 "kind": c.kind, "id": c.id, "ts": c.ts,
                 "ciphertext": B64.encode(e2e::seal(key, plain, &ctx)?),
-            }));
+            });
+            super::sync::add_relation_keys(&mut row, c.kind, &c.data);
+            records.push(row);
         }
         let _: Value = client.post(
             &url,

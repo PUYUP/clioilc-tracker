@@ -282,15 +282,46 @@ impl Syncer {
             Some(key) => {
                 let plain = serde_json::to_vec(&p.data)?;
                 let blob = e2e::seal(key, &plain, &e2e::record_aad(p.kind, &p.id))?;
-                json!({
+                let mut row = json!({
                     "kind": p.kind,
                     "id": p.id,
                     "ts": p.ts,
                     "project_id": p.project_id,
                     "ciphertext": B64.encode(blob),
-                })
+                });
+                add_relation_keys(&mut row, p.kind, &p.data);
+                row
             }
         })
+    }
+}
+
+/// Copy a record's relation keys out of its (to be sealed) data into the
+/// clear row, so the server can page and filter the timeline without
+/// opening it (backend docs/encryption.md, "Kolom relasi"): a prompt's
+/// session and subagent flag, a block's message and kind. Hashes and flags
+/// only, all already public in `messages`; the dashboard checks them
+/// against the sealed copy. A tool call adds only whether it made commits
+/// (`has_commits`; the commits stay sealed); the server links its message
+/// through `tool_calls`.
+pub fn add_relation_keys(row: &mut Value, kind: &str, data: &Value) {
+    if kind == "tool_call" {
+        let made = data
+            .get("commits")
+            .and_then(Value::as_array)
+            .is_some_and(|c| !c.is_empty());
+        row["has_commits"] = Value::Bool(made);
+        return;
+    }
+    let pick: &[(&str, &str)] = match kind {
+        "prompt" => &[("session_id", "session_id"), ("is_subagent", "is_subagent")],
+        "block" => &[("message_id", "message_id"), ("sub_kind", "kind")],
+        _ => &[],
+    };
+    for (to, from) in pick {
+        if let Some(v) = data.get(from).filter(|v| !v.is_null()) {
+            row[*to] = v.clone();
+        }
     }
 }
 
@@ -517,5 +548,48 @@ fn follow_service(store: &Store, resend: bool) -> Result<()> {
                 STALLED.as_secs() / 60
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::add_relation_keys;
+    use serde_json::json;
+
+    #[test]
+    fn relation_keys_are_copied_per_kind() {
+        let mut row = json!({"kind": "prompt"});
+        let data =
+            json!({"project_id": "p", "session_id": "s", "is_subagent": true, "text": "secret"});
+        add_relation_keys(&mut row, "prompt", &data);
+        assert_eq!(
+            row,
+            json!({"kind": "prompt", "session_id": "s", "is_subagent": true})
+        );
+
+        let mut row = json!({});
+        add_relation_keys(
+            &mut row,
+            "block",
+            &json!({"message_id": "m", "kind": "thinking", "text": "x"}),
+        );
+        assert_eq!(row, json!({"message_id": "m", "sub_kind": "thinking"}));
+
+        let mut row = json!({});
+        add_relation_keys(
+            &mut row,
+            "tool_call",
+            &json!({"full_name": "Bash", "summary": "ls"}),
+        );
+        assert_eq!(row, json!({"has_commits": false}));
+
+        let mut row = json!({});
+        let commit = json!({"commits": [{"hash": "3c514b0", "subject": "fix"}]});
+        add_relation_keys(&mut row, "tool_call", &commit);
+        assert_eq!(row, json!({"has_commits": true}));
+
+        let mut row = json!({});
+        add_relation_keys(&mut row, "work_item", &json!({"title": "x"}));
+        assert_eq!(row, json!({}));
     }
 }
