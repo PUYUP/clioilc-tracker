@@ -364,6 +364,7 @@ dependencies = [
  "clioilc-core",
  "clioilc-devin",
  "clioilc-gemini",
+ "clioilc-opencode",
  "ctrlc",
  "ed25519-dalek",
  "gethostname",
@@ -468,6 +469,19 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clioilc-core",
+]
+
+[[package]]
+name = "clioilc-opencode"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clioilc-core",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

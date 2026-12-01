@@ -1,6 +1,6 @@
 # clioilc
 
-CLI untuk memantau riwayat tool AI (Claude Code, Devin CLI, Codex, Gemini CLI, dll.):
+CLI untuk memantau riwayat tool AI (Claude Code, Devin CLI, Codex, opencode, Gemini CLI, dll.):
 
 - **mencatat event perubahan file** (dibuat, diubah, di-rename, dihapus) ke log lokal;
 - **membaca isi file secara realtime**, seperti `tail -F` untuk banyak file sekaligus. Hanya
@@ -269,6 +269,42 @@ Data Codex masuk per giliran, setelah Codex memperbarui baris `threads`. `logs_2
 (log debug Codex) dan `auth.json` tidak dibaca. Harga model OpenAI ada di server (lihat
 `backend/docs/pricing.md`). Model yang tidak ada di halaman pricing OpenAI, seperti
 `gpt-reserve`, tercatat sebagai `unpriced`.
+
+#### opencode
+
+opencode (CLI dan aplikasi desktop, versi 2.x) menyimpan riwayatnya di SQLite:
+`~/.local/share/opencode/opencode.db` (`$XDG_DATA_HOME/opencode` kalau variabel itu diset).
+`log/opencode.log` di sebelahnya hanya berisi diagnostik server, tanpa percakapan maupun token,
+jadi tidak dibaca. Reader `opencode` membuka database **read-only**. `watch` dan
+`service install` ikut membacanya, sama seperti Devin.
+
+```sh
+cargo run -q --release -- usage import --reader opencode   # isi riwayat (aman diulang)
+```
+
+opencode mengubah baris di tempat selama respons berjalan (token dan status tool baru terisi
+di akhir), jadi posisi baca adalah `time_updated` (milidetik), bukan nomor baris. Respons baru
+dibaca setelah selesai (`time.completed` atau `error` terisi). Baris di milidetik posisi baca
+dibaca ulang supaya tidak ada yang terlewat; dedupe membuatnya aman.
+
+| Di opencode | Di clioilc |
+|---|---|
+| `session_message` `assistant` (`data.tokens`, `data.model.id`) | satu pesan, id = id message. `output` = `tokens.output + tokens.reasoning`; `input` sudah tanpa cache |
+| `session_message` `compaction` (selesai) | pesan tanpa blok, dengan token ringkasannya |
+| `session_part` `text`, `reasoning` | blok teks dan thinking (privat) |
+| tool `shell`/`bash`, `edit`, `write`, `read`, `glob`, `grep`, `list` | `Bash`, `Edit`, `Write`, `Read`, `Glob`, `Grep`, `Glob`; path dijadikan absolut |
+| `apply_patch` | `Edit` (Update/Delete) atau `Write` (Add), satu pemanggilan per file |
+| `webfetch`, `websearch`, `todowrite`, `question`, `skill`, `subagent`/`task` | `WebFetch`, `WebSearch`, `TodoWrite`, `AskUserQuestion`, `Skill`, `Agent` |
+| `execute` (code mode), tool MCP (`<server>_<tool>`) | `execute` dengan nama tool yang dipanggil skrip sebagai ringkasan; `mcp` |
+| `state.status` dan `state.metadata.exit` | hasil tool. Gagal kalau status `error` atau exit code bukan 0 |
+| `session_message` `user` | prompt (`synthetic`, `shell`, `idle` bukan prompt) |
+| `session_v2.parent_id` | subagent memakai id sesi induk paling atas |
+| `session_v2.directory` | proyek, dengan nama gaya Claude Code |
+| `data.error` | status error: HTTP 429 → `rate_limit`, 529 → `overloaded`, selain itu tipe error dalam snake_case (`APIError` → `api_error`) |
+
+Model dengan awalan penyedia (`anthropic/claude-sonnet-4.5` lewat OpenRouter) dicatat dengan
+bagian terakhirnya. Token pembuatan judul sesi tidak terhitung: opencode hanya menambahkannya
+ke total sesi (`session_v2.tokens_*`), tanpa message sendiri.
 
 ### `journal`
 
@@ -904,6 +940,7 @@ core/                 clioilc-core: trait Reader, Store, watcher, tail
 readers/claude/       reader ~/.claude/projects (project = folder pertama) + parser log
 readers/gemini/       reader ~/.gemini
 readers/devin/        reader Devin CLI: membaca sessions.db (SQLite) read-only per row_id
+readers/opencode/     reader opencode: membaca opencode.db (SQLite) read-only per time_updated
 clioilc/              binary CLI
 docs/readers.md       kontrak reader: format Record yang harus keluar dari setiap reader
   src/readers.rs      daftar reader (diubah otomatis oleh `add mod`)
