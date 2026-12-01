@@ -1,6 +1,6 @@
 # clioilc
 
-CLI untuk memantau riwayat tool AI (Claude Code, Devin CLI, Gemini CLI, dll.):
+CLI untuk memantau riwayat tool AI (Claude Code, Devin CLI, Codex, Gemini CLI, dll.):
 
 - **mencatat event perubahan file** (dibuat, diubah, di-rename, dihapus) ke log lokal;
 - **membaca isi file secara realtime**, seperti `tail -F` untuk banyak file sekaligus. Hanya
@@ -238,6 +238,37 @@ kedua. `service install` otomatis ikut membaca Devin.
 
 Kalau Devin mengubah format datanya, node yang tidak bisa dibaca tidak dilewati diam-diam: `watch` dan
 `usage import` menampilkan jumlahnya sebagai peringatan.
+
+#### Codex
+
+Codex (CLI dan ekstensi IDE) mencatat daftar sesinya di tabel `threads` dalam
+`~/.codex/state_<N>.sqlite`. Isi tiap sesi ditulis ke file rollout JSONL di
+`~/.codex/sessions/YYYY/MM/DD/`. Lokasinya mengikuti `$CODEX_HOME` kalau variabel itu diset.
+Reader `codex` membuka database **read-only**. Setiap sesi yang `updated_at`-nya lebih baru dari
+posisi baca terakhir dibaca ulang dari file rollout-nya. Ini aman karena semua id diambil dari
+file. `watch` dan `service install` ikut membaca Codex, sama seperti Devin.
+
+```sh
+cargo run -q --release -- usage import --reader codex   # isi riwayat (aman diulang)
+```
+
+| Di Codex | Di clioilc |
+|---|---|
+| item asisten (`message`, `reasoning`, tool call) lalu `token_usage_record` | satu pesan per respons, id = `response_id`. Log versi lama yang hanya punya `token_count` memakai id item pertamanya |
+| `usage.input_tokens` (sudah termasuk cache) | `input` = `input_tokens − cached_input_tokens − cache_write_input_tokens` |
+| `turn_context.model` | model |
+| `shell`, `exec_command`, tool `exec` (skrip JavaScript) | `Bash`. Perintah diambil dari literal `cmd` di skrip. Kalau perintahnya dihitung oleh kode, skripnya yang menjadi ringkasan |
+| `apply_patch` | `Edit` (Update/Delete) atau `Write` (Add), satu pemanggilan per file, dengan path absolut |
+| `update_plan`, `view_image`, `spawn_agent`, tool MCP | `TodoWrite`, `Read`, `Agent`, `mcp` |
+| `*_call_output` | hasil tool. Dianggap gagal kalau `success: false`, exit code bukan 0, atau `Script failed` |
+| `event_msg` `user_message` | prompt (tanpa `<environment_context>`) |
+| `thread_spawn_edges` | subagent memakai id sesi induknya |
+| `threads.cwd`, `threads.git_branch` | proyek (nama gaya Claude Code) dan branch |
+
+Data Codex masuk per giliran, setelah Codex memperbarui baris `threads`. `logs_2.sqlite`
+(log debug Codex) dan `auth.json` tidak dibaca. Harga model OpenAI ada di server (lihat
+`backend/docs/pricing.md`). Model yang tidak ada di halaman pricing OpenAI, seperti
+`gpt-reserve`, tercatat sebagai `unpriced`.
 
 ### `journal`
 

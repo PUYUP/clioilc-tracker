@@ -5,6 +5,7 @@ edition.workspace = true
 description = "CLI for clioilc file-change tracking"
 
 [dependencies]
+clioilc-codex = { path = "../readers/codex" }
 clioilc-claude = { path = "../readers/claude" }
 clioilc-gemini = { path = "../readers/gemini" }
 clioilc-devin = { path = "../readers/devin" }
