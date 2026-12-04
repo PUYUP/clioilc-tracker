@@ -49,6 +49,13 @@ struct Link {
     share_from: Option<String>,
 }
 
+/// The part of `projects/<project>/me/` that `link` needs.
+#[derive(Deserialize)]
+struct ProjectMode {
+    #[serde(default)]
+    enc_mode: String,
+}
+
 /// Claude Code names a project after its folder, with every character
 /// that is not an ASCII letter or digit replaced by `-`.
 pub fn claude_project_name(dir: &Path) -> String {
@@ -200,6 +207,27 @@ fn describe(db: &UsageDb, key: &str) -> Result<String> {
     })
 }
 
+/// Accounts and workspaces must use the same encryption mode to share.
+/// Returns what to do about it when they do not. An unknown workspace mode
+/// (empty) passes: the server checks again when linking.
+fn mode_mismatch(account: &str, workspace: &str, ws: &str) -> Option<String> {
+    match (account == "e2e", workspace) {
+        (true, "server") => Some(format!(
+            "{ws} is a server-mode workspace, but your account is end-to-end; \
+             end-to-end accounts share only in end-to-end workspaces.\n\
+             A workspace's mode cannot be changed. Create a new workspace in the dashboard with \
+             Encryption set to End-to-end, add the project there, then run \
+             `clioilc link <workspace>/<project>` again."
+        )),
+        (false, "e2e") => Some(format!(
+            "{ws} is an end-to-end workspace, but your account is in server mode; \
+             it accepts end-to-end accounts only.\n\
+             Link this folder to a project in a server-mode workspace instead."
+        )),
+        _ => None,
+    }
+}
+
 pub fn link(store: &Store, opts: Options) -> Result<()> {
     let auth = auth::require(store.data_dir())?;
     let client = Client::new(&auth.server, Some(&auth.token))?;
@@ -213,11 +241,16 @@ pub fn link(store: &Store, opts: Options) -> Result<()> {
     let key = db.project_key(&name);
 
     let base = format!("/api/v1/workspaces/{ws}/projects/{project}/");
-    if let Err(err) = client.get::<serde_json::Value>(&base) {
-        if api_error_of(&err).is_some_and(|e| e.status == 404) {
-            bail!("{ws}/{project} not found, or you are not a member of it");
+    let settings: ProjectMode = match client.get(&format!("{base}me/")) {
+        Ok(settings) => settings,
+        Err(err) if api_error_of(&err).is_some_and(|e| e.status == 404) => {
+            bail!("{ws}/{project} not found, or you are not a member of it")
         }
-        return Err(err);
+        Err(err) => return Err(err),
+    };
+    // Before any question: the answers would be for nothing.
+    if let Some(why) = mode_mismatch(&auth.enc_mode, &settings.enc_mode, ws) {
+        bail!(why);
     }
 
     eprintln!("folder:  {} ({})", dir.display(), describe(&db, &key)?);
@@ -261,12 +294,12 @@ pub fn link(store: &Store, opts: Options) -> Result<()> {
                     "skipped {label}: already linked to another project (`clioilc unlink` first)"
                 ),
                 Some("forbidden") => bail!("your role in {ws}/{project} cannot link folders"),
-                Some("e2e_workspace_required") => bail!(
-                    "{ws} is not an end-to-end workspace; end-to-end accounts share only in end-to-end workspaces"
-                ),
-                Some("e2e_account_required") => bail!(
-                    "{ws} is an end-to-end workspace; it accepts end-to-end accounts only"
-                ),
+                Some("e2e_workspace_required") => {
+                    bail!(mode_mismatch("e2e", "server", ws).unwrap_or_default())
+                }
+                Some("e2e_account_required") => {
+                    bail!(mode_mismatch("server", "e2e", ws).unwrap_or_default())
+                }
                 _ => return Err(err),
             },
         }
@@ -369,6 +402,21 @@ mod tests {
         for (raw, want) in GIT_REMOTE_CASES {
             assert_eq!(normalize_remote(raw).as_deref(), *want, "{raw}");
         }
+    }
+
+    #[test]
+    fn account_and_workspace_modes_must_match() {
+        assert_eq!(mode_mismatch("e2e", "e2e", "acme"), None);
+        assert_eq!(mode_mismatch("server", "server", "acme"), None);
+        // An unknown mode is left to the server.
+        assert_eq!(mode_mismatch("e2e", "", "acme"), None);
+        assert_eq!(mode_mismatch("server", "", "acme"), None);
+
+        let msg = mode_mismatch("e2e", "server", "acme").unwrap();
+        assert!(msg.starts_with("acme is a server-mode workspace"), "{msg}");
+        assert!(msg.contains("Encryption set to End-to-end"), "{msg}");
+        let msg = mode_mismatch("server", "e2e", "acme").unwrap();
+        assert!(msg.starts_with("acme is an end-to-end workspace"), "{msg}");
     }
 
     #[test]

@@ -532,10 +532,11 @@ cd ~/code/acme-api
   folder saudara seperti `app-v2` juga ikut terdaftar, jadi periksa daftarnya.
 - **Yang dilihat tim:** token, biaya, error, dan aksi tool. Prompt, balasan, dan thinking
   tetap pribadi, kecuali kamu menyalakan berbagi teks untuk proyek itu di dashboard.
-- Satu folder hanya bisa masuk ke satu proyek tim. Akun mode e2e belum bisa link.
+- Satu folder hanya bisa masuk ke satu proyek tim.
 - `--path <folder>` untuk folder selain folder saat ini.
 - **Workspace E2E:** akun E2E hanya bisa link ke workspace E2E, dan akun mode server hanya ke
-  workspace server. Lihat `clioilc team` di bawah.
+  workspace server. Mode dicek sebelum pertanyaan apa pun, dan mode workspace tidak bisa
+  diubah setelah dibuat. Lihat `clioilc team` di bawah.
 - **Tanpa target** (`clioilc link` saja), tracker membaca git remote folder ini lalu
   mencocokkannya dengan git remote proyek tim yang boleh kamu link (diisi admin di
   dashboard). Pencocokan dilakukan di laptop: remote foldermu tidak dikirim ke server.
