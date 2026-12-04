@@ -156,7 +156,13 @@ struct Building {
 }
 
 impl Building {
-    fn new(id: String, project: &str, ts: i64, branch: Option<String>, tool: Option<String>) -> Self {
+    fn new(
+        id: String,
+        project: &str,
+        ts: i64,
+        branch: Option<String>,
+        tool: Option<String>,
+    ) -> Self {
         Building {
             item: WorkItem {
                 id,
@@ -908,9 +914,10 @@ fn check_repository(item: &mut WorkItem, now: i64) {
                 }
             }
             if target_repo.is_none() {
-                target_repo = c.root.clone().or_else(|| {
-                    item.files.iter().find_map(|f| repo_of(&f.path))
-                });
+                target_repo = c
+                    .root
+                    .clone()
+                    .or_else(|| item.files.iter().find_map(|f| repo_of(&f.path)));
             }
             if let Some(repo) = target_repo {
                 *c = crate::git::with_stats(c.clone(), &repo);
@@ -1366,10 +1373,7 @@ mod tests {
                     tool: None,
                 },
             ),
-            (
-                60,
-                tool("Bash", "git commit -m 'add test file'", &[&hash]),
-            ),
+            (60, tool("Bash", "git commit -m 'add test file'", &[&hash])),
         ])
         .remove(0);
 

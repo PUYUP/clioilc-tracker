@@ -98,7 +98,13 @@ impl DatabaseSource for AntigravityReader {
             let cwd = parse_workspace_dir(&workspace_uris);
             let conv_path = convs_dir.join(format!("{conv_id}.db"));
             if conv_path.is_file() {
-                if let Err(e) = read_conversation(&conv_path, &conv_id, project.as_deref(), cwd.as_deref(), out) {
+                if let Err(e) = read_conversation(
+                    &conv_path,
+                    &conv_id,
+                    project.as_deref(),
+                    cwd.as_deref(),
+                    out,
+                ) {
                     eprintln!(
                         "[antigravity] error reading conversation {}: {e:#}",
                         conv_path.display()
@@ -167,7 +173,9 @@ fn read_conversation(
     // Pre-read model slugs from gen_metadata if present.
     let mut models_by_idx: HashMap<i64, String> = HashMap::new();
     if let Ok(mut g_stmt) = conn.prepare_cached("SELECT idx, data FROM gen_metadata") {
-        if let Ok(rows) = g_stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))) {
+        if let Ok(rows) =
+            g_stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))
+        {
             for item in rows.flatten() {
                 if let Some(slug) = extract_model_slug(&item.1) {
                     models_by_idx.insert(item.0, slug);
@@ -198,7 +206,7 @@ fn read_conversation(
         let payload = ProtoMessage::parse(&payload_bytes);
         let ts = meta
             .field(1)
-            .and_then(|v| parse_timestamp(v))
+            .and_then(parse_timestamp)
             .unwrap_or_else(Utc::now);
 
         match step_type {
@@ -266,7 +274,8 @@ fn read_conversation(
                         let raw_name = call_msg.string(2).unwrap_or_default();
                         let args_str = call_msg.string(3).unwrap_or("{}");
                         if !cid.is_empty() {
-                            let (c_name, summary, git_dirs) = parse_tool_call(raw_name, args_str, cwd);
+                            let (c_name, summary, git_dirs) =
+                                parse_tool_call(raw_name, args_str, cwd);
                             tool_calls.push(ToolCall {
                                 id: cid.to_string(),
                                 name: c_name,
@@ -375,7 +384,11 @@ fn read_conversation(
 }
 
 /// Map Antigravity tool name and arguments to canonical name, summary, and git dirs.
-pub fn parse_tool_call(name: &str, args_json: &str, cwd: Option<&str>) -> (String, String, Vec<String>) {
+pub fn parse_tool_call(
+    name: &str,
+    args_json: &str,
+    cwd: Option<&str>,
+) -> (String, String, Vec<String>) {
     let args: Value = serde_json::from_str(args_json).unwrap_or(Value::Null);
     let s = |k: &str| args[k].as_str().map(str::trim).filter(|v| !v.is_empty());
 
@@ -387,13 +400,38 @@ pub fn parse_tool_call(name: &str, args_json: &str, cwd: Option<&str>) -> (Strin
             let sum = s("toolSummary")
                 .map(|ts| format!("{ts}: {cmd}"))
                 .unwrap_or_else(|| cmd.to_string());
-            let dirs = git::commit_dirs(&cmd, cwd);
+            let dirs = git::commit_dirs(cmd, cwd);
             ("Bash", sum, dirs)
         }
-        "read_file" => ("Read", s("Path").or_else(|| s("path")).unwrap_or_default().to_string(), Vec::new()),
-        "edit_file" => ("Edit", s("Path").or_else(|| s("path")).unwrap_or_default().to_string(), Vec::new()),
-        "write_file" => ("Write", s("Path").or_else(|| s("path")).unwrap_or_default().to_string(), Vec::new()),
-        "search_web" => ("WebSearch", s("query").unwrap_or_default().to_string(), Vec::new()),
+        "read_file" => (
+            "Read",
+            s("Path")
+                .or_else(|| s("path"))
+                .unwrap_or_default()
+                .to_string(),
+            Vec::new(),
+        ),
+        "edit_file" => (
+            "Edit",
+            s("Path")
+                .or_else(|| s("path"))
+                .unwrap_or_default()
+                .to_string(),
+            Vec::new(),
+        ),
+        "write_file" => (
+            "Write",
+            s("Path")
+                .or_else(|| s("path"))
+                .unwrap_or_default()
+                .to_string(),
+            Vec::new(),
+        ),
+        "search_web" => (
+            "WebSearch",
+            s("query").unwrap_or_default().to_string(),
+            Vec::new(),
+        ),
         "invoke_subagent" => (
             "Agent",
             s("Role")
@@ -417,7 +455,14 @@ pub fn parse_tool_call(name: &str, args_json: &str, cwd: Option<&str>) -> (Strin
         ),
         other => {
             if other.starts_with("mcp__") {
-                ("mcp", s("query").or_else(|| s("url")).unwrap_or_default().to_string(), Vec::new())
+                (
+                    "mcp",
+                    s("query")
+                        .or_else(|| s("url"))
+                        .unwrap_or_default()
+                        .to_string(),
+                    Vec::new(),
+                )
             } else if clioilc_core::contract::is_label(other) {
                 (other, String::new(), Vec::new())
             } else {
@@ -598,67 +643,69 @@ mod tests {
 
     #[test]
     fn conforms_to_reader_contract() {
-        let mut records = Vec::new();
-
-        // 1. Prompt record
-        records.push(Record::Prompt(Prompt {
-            id: "p1".into(),
-            session_id: "s1".into(),
-            is_subagent: false,
-            timestamp: Utc::now(),
-            text: "analisis log database".into(),
-            branch: None,
-        }));
-
-        // 2. Message record
-        records.push(Record::Message(Message {
-            id: "m1".into(),
-            line_id: "s1#1".into(),
-            session_id: "s1".into(),
-            is_subagent: false,
-            timestamp: Utc::now(),
-            model: "gemini-3.8-flash-medium".into(),
-            status: Status::Ok,
-            usage: Usage {
-                input: 100,
-                cache_write: 0,
-                cache_read: 0,
-                output: 50,
-                cache_write_5m: None,
-                cache_write_1h: None,
-            },
-            speed: None,
-            blocks: vec![
-                TextBlock {
-                    kind: TextKind::Thinking,
-                    text: "periksa database".into(),
+        let records = vec![
+            // 1. Prompt record
+            Record::Prompt(Prompt {
+                id: "p1".into(),
+                session_id: "s1".into(),
+                is_subagent: false,
+                timestamp: Utc::now(),
+                text: "analisis log database".into(),
+                branch: None,
+            }),
+            // 2. Message record
+            Record::Message(Message {
+                id: "m1".into(),
+                line_id: "s1#1".into(),
+                session_id: "s1".into(),
+                is_subagent: false,
+                timestamp: Utc::now(),
+                model: "gemini-3.8-flash-medium".into(),
+                status: Status::Ok,
+                usage: Usage {
+                    input: 100,
+                    cache_write: 0,
+                    cache_read: 0,
+                    output: 50,
+                    cache_write_5m: None,
+                    cache_write_1h: None,
                 },
-                TextBlock {
-                    kind: TextKind::Text,
-                    text: "hasil analisis log".into(),
-                },
-            ],
-            tool_calls: vec![ToolCall {
-                id: "call_1".into(),
-                name: "Bash".into(),
-                full_name: "run_command".into(),
-                summary: "ls -la".into(),
-                git_dirs: vec![],
-            }],
-            branch: None,
-        }));
-
-        // 3. ToolResult record
-        records.push(Record::ToolResult(ToolResult {
-            tool_call_id: "call_1".into(),
-            is_error: false,
-            error_text: None,
-            timestamp: Some(Utc::now()),
-            commits: vec![],
-            prs: vec![],
-        }));
+                speed: None,
+                blocks: vec![
+                    TextBlock {
+                        kind: TextKind::Thinking,
+                        text: "periksa database".into(),
+                    },
+                    TextBlock {
+                        kind: TextKind::Text,
+                        text: "hasil analisis log".into(),
+                    },
+                ],
+                tool_calls: vec![ToolCall {
+                    id: "call_1".into(),
+                    name: "Bash".into(),
+                    full_name: "run_command".into(),
+                    summary: "ls -la".into(),
+                    git_dirs: vec![],
+                }],
+                branch: None,
+            }),
+            // 3. ToolResult record
+            Record::ToolResult(ToolResult {
+                tool_call_id: "call_1".into(),
+                is_error: false,
+                error_text: None,
+                timestamp: Some(Utc::now()),
+                commits: vec![],
+                prs: vec![],
+            }),
+        ];
 
         // Validate contract
-        clioilc_core::contract::assert_conforms("antigravity", Some("-Volumes-SSD1-test"), &records);
+        clioilc_core::contract::assert_conforms(
+            "antigravity",
+            Some("-Volumes-SSD1-test"),
+            &records,
+        );
     }
 }

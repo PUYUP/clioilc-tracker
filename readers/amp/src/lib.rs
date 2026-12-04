@@ -52,9 +52,14 @@ impl Reader for AmpReader {
 
     fn parse_line(&self, line: &[u8]) -> Vec<Record> {
         // Amp exports are typically complete JSON objects. If a line is a full export:
-        if line.starts_with(b"{") && (line.contains(&b"\"messages\""[0]) || line.contains(&b"\"threadId\""[0])) {
+        if line.starts_with(b"{")
+            && (line.contains(&b"\"messages\""[0]) || line.contains(&b"\"threadId\""[0]))
+        {
             if let Ok(export) = serde_json::from_slice::<AmpThreadExport>(line) {
-                return export_to_records(&export).into_iter().map(|(_, r)| r).collect();
+                return export_to_records(&export)
+                    .into_iter()
+                    .map(|(_, r)| r)
+                    .collect();
             }
         }
         Vec::new()
@@ -67,7 +72,11 @@ impl Reader for AmpReader {
 
 impl DatabaseSource for AmpReader {
     fn path(&self) -> Result<PathBuf> {
-        let p = home_dir()?.join(".local").join("share").join("amp").join("history.jsonl");
+        let p = home_dir()?
+            .join(".local")
+            .join("share")
+            .join("amp")
+            .join("history.jsonl");
         if p.exists() {
             Ok(p)
         } else {
@@ -154,7 +163,7 @@ pub fn poll_stamp() -> Vec<Option<SystemTime>> {
             if entry.path().extension().is_some_and(|ext| ext == "log") {
                 if let Ok(meta) = entry.metadata() {
                     if let Ok(mtime) = meta.modified() {
-                        if max_log_mtime.map_or(true, |prev| mtime > prev) {
+                        if max_log_mtime.is_none_or(|prev| mtime > prev) {
                             max_log_mtime = Some(mtime);
                         }
                     }
@@ -166,7 +175,11 @@ pub fn poll_stamp() -> Vec<Option<SystemTime>> {
 
     // 3. last-threads directory mtime
     let last_threads = home.join(".local/share/amp/last-threads");
-    stamps.push(std::fs::metadata(last_threads).and_then(|m| m.modified()).ok());
+    stamps.push(
+        std::fs::metadata(last_threads)
+            .and_then(|m| m.modified())
+            .ok(),
+    );
 
     stamps
 }
@@ -458,7 +471,8 @@ pub fn export_to_records(export: &AmpThreadExport) -> Vec<(Option<String>, Recor
                         }
                     } else if block.kind == "tool_result" {
                         if let Some(tool_call_id) = &block.tool_use_id {
-                            let (is_error, error_text, output) = parse_tool_result_run(block.run.as_ref());
+                            let (is_error, error_text, output) =
+                                parse_tool_result_run(block.run.as_ref());
                             let (commits, prs) = if is_error {
                                 (Vec::new(), Vec::new())
                             } else {
@@ -520,7 +534,8 @@ pub fn export_to_records(export: &AmpThreadExport) -> Vec<(Option<String>, Recor
                             if let Some(cid) = &block.id {
                                 let raw_name = block.name.as_deref().unwrap_or("unknown");
                                 let canonical_name = map_tool_name(raw_name);
-                                let (summary, workdir) = extract_tool_summary(raw_name, block.input.as_ref());
+                                let (summary, workdir) =
+                                    extract_tool_summary(raw_name, block.input.as_ref());
 
                                 let git_dirs = if canonical_name == "Bash" && !summary.is_empty() {
                                     let dir = workdir.as_deref().unwrap_or(cwd_clean);
@@ -653,22 +668,31 @@ fn extract_tool_summary(name: &str, input: Option<&Value>) -> (String, Option<St
         return (String::new(), None);
     };
 
-    let workdir = input.get("workdir").and_then(|v| v.as_str()).map(String::from);
+    let workdir = input
+        .get("workdir")
+        .and_then(|v| v.as_str())
+        .map(String::from);
 
     let summary = match name {
-        "shell_command" | "bash" | "exec" => {
-            input.get("command").and_then(|v| v.as_str()).unwrap_or("").to_string()
-        }
+        "shell_command" | "bash" | "exec" => input
+            .get("command")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
         "code_exec" => {
             let code = input.get("code").and_then(|v| v.as_str()).unwrap_or("");
             code.lines().next().unwrap_or("").to_string()
         }
-        "read_file" | "edit_file" | "write_file" | "read" | "edit" | "write" => {
-            input.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string()
-        }
-        "grep" | "search" => {
-            input.get("query").and_then(|v| v.as_str()).unwrap_or("").to_string()
-        }
+        "read_file" | "edit_file" | "write_file" | "read" | "edit" | "write" => input
+            .get("path")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        "grep" | "search" => input
+            .get("query")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
         _ => {
             // First string value found
             if let Some(obj) = input.as_object() {
@@ -825,7 +849,8 @@ mod tests {
             return;
         }
         let content = std::fs::read(export_path).expect("reading real export");
-        let export: AmpThreadExport = serde_json::from_slice(&content).expect("parsing real export");
+        let export: AmpThreadExport =
+            serde_json::from_slice(&content).expect("parsing real export");
         let records = export_to_records(&export);
         assert!(!records.is_empty(), "records should not be empty");
 
