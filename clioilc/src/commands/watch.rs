@@ -54,12 +54,11 @@ pub fn run(
     // Checked every minute, so a schedule set later is picked up too.
     super::standup::spawn_schedule(Store::new(store.data_dir()), &STOP);
 
-    // Tools that keep their history in a database (Devin) are read too,
-    // whichever reader watches the log files.
+    // Tools that keep their history in a database (Devin, Codex, Copilot, ...)
+    // are read too, the watched reader's own included: its log files alone
+    // may yield nothing (`parse_line` is empty for database readers), and
+    // records read both ways are upserts.
     for db_reader in readers::all() {
-        if db_reader.name() == reader.name() {
-            continue;
-        }
         if let Some(path) = db_reader
             .database()
             .and_then(|d| d.path().ok())
