@@ -1,0 +1,12 @@
+[package]
+name = "clioilc-copilot"
+version.workspace = true
+edition.workspace = true
+description = "clioilc reader for GitHub Copilot CLI sessions in ~/.copilot"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+clioilc-core.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true

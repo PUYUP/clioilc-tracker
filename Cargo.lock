@@ -361,6 +361,7 @@ dependencies = [
  "clioilc-claude",
  "clioilc-cline",
  "clioilc-codex",
+ "clioilc-copilot",
  "clioilc-core",
  "clioilc-devin",
  "clioilc-gemini",
@@ -432,6 +433,17 @@ dependencies = [
  "chrono",
  "clioilc-core",
  "regex",
+ "rusqlite",
+ "serde_json",
+]
+
+[[package]]
+name = "clioilc-copilot"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clioilc-core",
  "rusqlite",
  "serde_json",
 ]

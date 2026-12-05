@@ -12,6 +12,7 @@ pub fn all() -> Vec<Box<dyn Reader>> {
         Box::new(clioilc_cline::ClineReader),
         Box::new(clioilc_codex::CodexReader),
         Box::new(clioilc_opencode::OpencodeReader),
+        Box::new(clioilc_copilot::CopilotReader),
         // clioilc-add-mod:insert-here
     ]
 }
