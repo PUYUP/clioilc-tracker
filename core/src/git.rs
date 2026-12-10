@@ -356,12 +356,13 @@ fn parse_shell(src: &str) -> Vec<Part> {
                 // Heredoc bodies start on the next line: skip them.
                 for (delim, strip_tabs) in std::mem::take(&mut heredocs) {
                     loop {
-                        let start = i + 1;
+                        // The body may run to the end of the text.
+                        let start = (i + 1).min(chars.len());
                         let mut j = start;
                         while j < chars.len() && chars[j] != '\n' {
                             j += 1;
                         }
-                        let line: String = chars[start.min(chars.len())..j].iter().collect();
+                        let line: String = chars[start..j].iter().collect();
                         i = j;
                         let line = if strip_tabs {
                             line.trim_start_matches('\t')
@@ -622,6 +623,19 @@ pub fn normalize_remote(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heredoc_body_running_to_the_end_does_not_panic() {
+        // The first body takes the rest of the text; the second has none.
+        for cmd in [
+            "cat <<A <<B\nA\n",
+            "cat <<A <<B\nx",
+            "cat <<A\n",
+            "cat <<A <<B\n",
+        ] {
+            let _ = commit_dirs(cmd, None);
+        }
+    }
 
     #[test]
     fn reads_commit_lines_from_output() {

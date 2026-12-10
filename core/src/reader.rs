@@ -10,6 +10,23 @@ pub trait Reader {
     /// Default directory to watch recursively.
     fn default_watch_dir(&self) -> Result<PathBuf>;
 
+    /// Every directory to watch, each with the profile it belongs to. Tools
+    /// that can run with several config directories (e.g. Claude Code's
+    /// `~/.claude-work`) return one root per profile. `extra` are folders
+    /// the user listed in `<data dir>/watch-dirs` for this reader.
+    ///
+    /// Roots may not exist (yet): the watcher skips them and looks again
+    /// later, so a profile created while it runs is picked up.
+    fn watch_roots(&self, extra: &[PathBuf]) -> Result<Vec<WatchRoot>> {
+        let mut roots = vec![WatchRoot::new(self.default_watch_dir()?, None)];
+        roots.extend(
+            extra
+                .iter()
+                .map(|dir| WatchRoot::new(dir.clone(), dir_label(dir))),
+        );
+        Ok(roots)
+    }
+
     /// File extensions this reader tracks (matched case-insensitively).
     fn extensions(&self) -> &'static [&'static str];
 
@@ -42,6 +59,27 @@ pub trait Reader {
                     .any(|t| t.eq_ignore_ascii_case(ext))
             })
     }
+}
+
+/// A directory a reader watches, and the profile its logs belong to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchRoot {
+    pub dir: PathBuf,
+    /// e.g. `work` for `~/.claude-work`; `None` for the tool's default
+    /// location (reported as `default`).
+    pub profile: Option<String>,
+}
+
+impl WatchRoot {
+    pub fn new(dir: PathBuf, profile: Option<String>) -> Self {
+        Self { dir, profile }
+    }
+}
+
+/// A folder's name without its leading dot, as a profile label.
+pub fn dir_label(dir: &Path) -> Option<String> {
+    let name = dir.file_name()?.to_str()?.trim_start_matches('.');
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 /// A tool history kept in a database: read the rows added after a cursor.

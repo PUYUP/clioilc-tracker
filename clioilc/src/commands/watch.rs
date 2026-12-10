@@ -2,7 +2,7 @@ use super::usage::Ingest;
 use crate::readers;
 use anyhow::{Context, Result};
 use clioilc_core::watcher::{self, Handler, Options};
-use clioilc_core::Store;
+use clioilc_core::{Store, WatchRoot};
 use std::io::{self, BufWriter, StdoutLock, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,12 +18,8 @@ pub fn run(
     sync_every: Option<Duration>,
 ) -> Result<()> {
     let reader = readers::find(reader)?;
-    let dir = match path {
-        Some(p) => p,
-        None => reader.default_watch_dir()?,
-    };
     let mut writer = store.writer()?;
-    let ingest = Ingest::open(store, reader.as_ref(), &dir)?;
+    let ingest = Ingest::open(store, reader.as_ref())?;
 
     // First Ctrl+C stops gracefully (pending events recorded, read positions
     // saved); a second one exits immediately.
@@ -34,7 +30,6 @@ pub fn run(
     })
     .context("installing Ctrl+C handler")?;
 
-    eprintln!("[{}] watching {} (recursive)", reader.name(), dir.display());
     eprintln!(
         "events -> {}, usage -> {}; Ctrl+C to stop",
         store.path().display(),
@@ -79,7 +74,20 @@ pub fn run(
         lines: follow.then(|| BufWriter::with_capacity(256 * 1024, io::stdout().lock())),
         ingest,
     };
-    watcher::run(reader.as_ref(), &dir, &mut writer, opts, &mut output)
+    // Looked up again every 30s: a profile created later is watched too.
+    let mut discover = || {
+        super::usage::watch_roots(store, reader.as_ref(), path.clone()).unwrap_or_else(|err| {
+            eprintln!("watch error: {err:#}");
+            Vec::new()
+        })
+    };
+    watcher::run(
+        reader.as_ref(),
+        &mut discover,
+        &mut writer,
+        opts,
+        &mut output,
+    )
 }
 
 struct Output<'a> {
@@ -111,6 +119,16 @@ impl Handler for Output<'_> {
         if written.is_err() {
             self.close();
         }
+    }
+
+    fn on_root_added(&mut self, root: &WatchRoot) {
+        eprintln!(
+            "[{}] watching {}{} (recursive)",
+            self.ingest.reader_name(),
+            root.dir.display(),
+            super::usage::profile_note(root)
+        );
+        self.ingest.add_root(root);
     }
 
     fn on_batch_end(&mut self) {

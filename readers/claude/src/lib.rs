@@ -3,7 +3,7 @@ use chrono::{DateTime, Utc};
 use clioilc_core::usage::{
     Message, Prompt, Record, Status, TextBlock, TextKind, ToolCall, ToolResult, Usage,
 };
-use clioilc_core::{git, home_dir, Reader};
+use clioilc_core::{git, home_dir, Reader, WatchRoot};
 use memchr::memmem;
 use serde::de::{self, IgnoredAny, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -16,7 +16,9 @@ const ERROR_PREFIX: usize = 4_096;
 /// Context Claude Code injects into user prompts; not something the human typed.
 const INJECTED_TAGS: &[&str] = &["system-reminder", "ide_opened_file", "ide_selection"];
 
-/// Reader for Claude Code session logs in `~/.claude/projects`.
+/// Reader for Claude Code session logs in `~/.claude/projects`, and in the
+/// `projects` folder of every other profile (config directory): `~/.claude-*`,
+/// `~/.claude.*`, `$CLAUDE_CONFIG_DIR`, and folders listed in `watch-dirs`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ClaudeReader;
 
@@ -27,6 +29,14 @@ impl Reader for ClaudeReader {
 
     fn default_watch_dir(&self) -> Result<PathBuf> {
         Ok(home_dir()?.join(".claude").join("projects"))
+    }
+
+    fn watch_roots(&self, extra: &[PathBuf]) -> Result<Vec<WatchRoot>> {
+        let home = home_dir()?;
+        let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        Ok(profile_roots(&home, config_dir, extra))
     }
 
     fn extensions(&self) -> &'static [&'static str] {
@@ -56,6 +66,67 @@ impl Reader for ClaudeReader {
             Err(_) => Vec::new(),
         }
     }
+}
+
+/// The `projects` folder of each Claude Code profile: the default
+/// `~/.claude`, profiles in the home folder named `.claude-<name>` (or
+/// `.claude.<name>`, `.claude_<name>`), `$CLAUDE_CONFIG_DIR`, and `extra`.
+/// The watcher runs as a service without the shell's environment, so
+/// profiles are found by name rather than only through the variable.
+fn profile_roots(home: &Path, config_dir: Option<PathBuf>, extra: &[PathBuf]) -> Vec<WatchRoot> {
+    let default = home.join(".claude");
+    let mut configs = vec![default.clone()];
+    configs.extend(config_dir);
+    let mut found: Vec<(bool, PathBuf)> = std::fs::read_dir(home)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(is_profile_name))
+        // `~/.claude.json` and its backups are files.
+        .filter(|e| e.path().is_dir())
+        .map(|e| (e.file_type().is_ok_and(|t| t.is_symlink()), e.path()))
+        .collect();
+    // Real folders first: a symlink to one is read once, under the real
+    // folder's label (duplicates are dropped by the watcher).
+    found.sort();
+    configs.extend(found.into_iter().map(|(_, path)| path));
+    configs.extend(extra.iter().cloned());
+
+    configs
+        .into_iter()
+        .map(|config| {
+            // `watch-dirs` may name the profile folder or its `projects`.
+            let (config, projects) = if config.file_name().is_some_and(|n| n == "projects") {
+                (
+                    config.parent().map_or(config.clone(), Path::to_path_buf),
+                    config,
+                )
+            } else {
+                let projects = config.join("projects");
+                (config, projects)
+            };
+            let profile = (config != default).then(|| profile_label(&config));
+            WatchRoot::new(projects, profile.flatten())
+        })
+        .collect()
+}
+
+/// `.claude-work`, `.claude.personal`, `.claude_x`: not `.claude` itself.
+fn is_profile_name(name: &str) -> bool {
+    name.strip_prefix(".claude")
+        .and_then(|rest| rest.strip_prefix(['-', '.', '_']))
+        .is_some_and(|label| !label.is_empty())
+}
+
+/// `~/.claude-work` -> `work`; `/x/claude-team` -> `team`; `/x/acme` -> `acme`.
+fn profile_label(config: &Path) -> Option<String> {
+    let name = config.file_name()?.to_str()?.trim_start_matches('.');
+    let label = name
+        .strip_prefix("claude")
+        .map(|rest| rest.trim_start_matches(['-', '.', '_']))
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or(name);
+    (!label.is_empty()).then(|| label.to_string())
 }
 
 /// The subset of a log line we read. Unknown fields (file snapshots, tool
@@ -492,6 +563,65 @@ fn string_or_none<'de, D: Deserializer<'de>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_every_profile() {
+        let home = std::env::temp_dir().join(format!("clioilc-claude-home-{}", std::process::id()));
+        for dir in [
+            ".claude",
+            ".claude-work",
+            ".claude.personal",
+            ".clauderc",
+            ".cache",
+        ] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        std::fs::write(home.join(".claude.json"), "{}").unwrap();
+        std::fs::create_dir_all(home.join(".claude-")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(home.join(".claude-work"), home.join(".claude-alias")).unwrap();
+
+        let roots = profile_roots(
+            &home,
+            Some(PathBuf::from("/opt/claude-team")),
+            &[PathBuf::from("/srv/acme/projects")],
+        );
+        let got: Vec<_> = roots
+            .iter()
+            .map(|r| (r.dir.clone(), r.profile.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (home.join(".claude/projects"), None),
+                (PathBuf::from("/opt/claude-team/projects"), Some("team")),
+                (home.join(".claude-work/projects"), Some("work")),
+                (home.join(".claude.personal/projects"), Some("personal")),
+                #[cfg(unix)]
+                (home.join(".claude-alias/projects"), Some("alias")),
+                (PathBuf::from("/srv/acme/projects"), Some("acme")),
+            ]
+        );
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn labels_profiles() {
+        assert!(is_profile_name(".claude-work"));
+        assert!(is_profile_name(".claude_x"));
+        assert!(!is_profile_name(".claude"));
+        assert!(!is_profile_name(".claude-"));
+        assert!(!is_profile_name(".clauderc"));
+        assert_eq!(
+            profile_label(Path::new("/h/.claude-work")).as_deref(),
+            Some("work")
+        );
+        assert_eq!(
+            profile_label(Path::new("/x/claude")).as_deref(),
+            Some("claude")
+        );
+        assert_eq!(profile_label(Path::new("/x/acme")).as_deref(), Some("acme"));
+    }
 
     #[test]
     fn project_is_first_directory_under_root() {

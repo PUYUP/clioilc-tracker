@@ -28,7 +28,8 @@ enum Commands {
         /// Reader name (default: first registered reader)
         #[arg(long)]
         reader: Option<String>,
-        /// Override the watch directory
+        /// Watch only this directory (default: every profile of the reader,
+        /// e.g. ~/.claude and ~/.claude-*; see `clioilc profiles`)
         #[arg(long)]
         path: Option<PathBuf>,
         /// Also print appended lines to stdout as `<path>\t<line>`
@@ -159,6 +160,13 @@ enum Commands {
         #[arg(long)]
         full: bool,
     },
+    /// Folders `watch` reads for a reader, one per profile (~/.claude,
+    /// ~/.claude-work, $CLAUDE_CONFIG_DIR, ...)
+    Profiles {
+        /// Reader name (default: first registered reader)
+        #[arg(long)]
+        reader: Option<String>,
+    },
     /// Token usage parsed from logs (stored in usage.db)
     Usage {
         #[command(subcommand)]
@@ -210,7 +218,7 @@ enum UsageCommands {
         /// Reader name (default: first registered reader)
         #[arg(long)]
         reader: Option<String>,
-        /// Override the directory to import from
+        /// Import only this directory (default: every profile of the reader)
         #[arg(long)]
         path: Option<PathBuf>,
     },
@@ -430,6 +438,9 @@ fn main() -> Result<()> {
                 full,
             },
         ),
+        Commands::Profiles { reader } => {
+            commands::usage::profiles(&open_store(data_dir)?, reader.as_deref())
+        }
         Commands::Usage { command } => match command {
             UsageCommands::Import { reader, path } => {
                 commands::usage::import(&open_store(data_dir)?, reader.as_deref(), path)

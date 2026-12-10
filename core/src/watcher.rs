@@ -1,7 +1,8 @@
-use crate::reader::Reader;
+use crate::reader::{Reader, WatchRoot};
+use crate::roots::Roots;
 use crate::store::{EventKind, EventWriter, TrackedEvent};
 use crate::tail::{Checkpoint, Tailer};
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Result};
 use chrono::{DateTime, Utc};
 use notify::event::ModifyKind;
 use notify::{EventKind as NotifyKind, RecursiveMode, Watcher};
@@ -29,6 +30,9 @@ const CHECKPOINT_EVERY: Duration = Duration::from_secs(5);
 const MISSING_GRACE: Duration = Duration::from_secs(10);
 /// Max queued notifications handled before the next read pass.
 const MAX_BATCH: usize = 4096;
+/// How often the reader's roots are looked up again, to start watching a
+/// profile created (or listed in `watch-dirs`) while running.
+const REDISCOVER: Duration = Duration::from_secs(30);
 
 /// Receives what the watcher produces.
 pub trait Handler {
@@ -38,6 +42,9 @@ pub trait Handler {
     /// Called after a read pass that delivered at least one line, e.g. to
     /// flush buffered output.
     fn on_batch_end(&mut self) {}
+    /// A directory is now watched: called for each root found at start, and
+    /// for roots that appear later.
+    fn on_root_added(&mut self, _root: &WatchRoot) {}
     /// A non-fatal error; watching continues.
     fn on_error(&mut self, err: anyhow::Error);
 }
@@ -50,43 +57,55 @@ pub struct Options<'a> {
     pub stop: &'a AtomicBool,
 }
 
-/// Watch `watch_dir` recursively: record debounced changes to tracked files
-/// and, when following, deliver their appended lines as they are written.
+/// Watch the directories `discover` returns, recursively: record debounced
+/// changes to tracked files and, when following, deliver their appended
+/// lines as they are written. `discover` is called again every
+/// [`REDISCOVER`]; directories that appear since are watched too.
 ///
 /// Runs until `opts.stop` is set or the underlying watcher stops. On a
 /// graceful stop, pending changes are recorded and read positions saved.
 pub fn run(
     reader: &dyn Reader,
-    watch_dir: &Path,
+    discover: &mut dyn FnMut() -> Vec<WatchRoot>,
     writer: &mut EventWriter,
     opts: Options<'_>,
     handler: &mut dyn Handler,
 ) -> Result<()> {
-    // Platform watchers report canonical paths (e.g. /private/var on macOS);
-    // canonicalize so paths can be made relative to the root.
-    let root = watch_dir
-        .canonicalize()
-        .with_context(|| format!("cannot watch {}", watch_dir.display()))?;
+    let wanted = discover();
+    let mut roots = Roots::new();
+    let initial = roots.add(wanted.iter().cloned());
+    if initial.is_empty() {
+        let dirs: Vec<_> = wanted.iter().map(|r| r.dir.display().to_string()).collect();
+        bail!("nothing to watch: {} not found", dirs.join(", "));
+    }
 
-    // Scan before arming the watch: bytes appended in between are picked up
-    // from the scanned offsets on the next event instead of being skipped.
     let mut follow = opts
         .follow
-        .map(|checkpoint| Follow::start(&root, reader, checkpoint, handler));
-
+        .map(|checkpoint| Follow::new(checkpoint, handler));
     let (tx, rx) = mpsc::channel::<notify::Result<notify::Event>>();
     let mut watcher = notify::recommended_watcher(tx)?;
-    watcher.watch(&root, RecursiveMode::Recursive)?;
-
-    let mut pending = Debouncer::new(DEBOUNCE, MAX_DELAY);
     let mut session = Session {
         reader,
-        root,
+        roots,
         writer,
         known: HashSet::new(),
     };
+    for root in &initial {
+        arm(root, reader, follow.as_mut(), &mut watcher, handler)?;
+    }
+
+    let mut pending = Debouncer::new(DEBOUNCE, MAX_DELAY);
+    let mut last_discover = Instant::now();
 
     while !opts.stop.load(Ordering::Relaxed) {
+        if last_discover.elapsed() >= REDISCOVER {
+            last_discover = Instant::now();
+            for root in session.roots.add(discover()) {
+                if let Err(err) = arm(&root, reader, follow.as_mut(), &mut watcher, handler) {
+                    handler.on_error(err);
+                }
+            }
+        }
         // While a backlog remains, keep reading instead of waiting.
         let backlog = follow.as_ref().is_some_and(Follow::has_backlog);
         let timeout = if backlog { Duration::ZERO } else { TICK };
@@ -130,6 +149,26 @@ pub fn run(
     Ok(())
 }
 
+/// Start reading and watching a root. Scans before arming the watch: bytes
+/// appended in between are picked up from the scanned offsets on the next
+/// event instead of being skipped.
+fn arm(
+    root: &WatchRoot,
+    reader: &dyn Reader,
+    follow: Option<&mut Follow>,
+    watcher: &mut notify::RecommendedWatcher,
+    handler: &mut dyn Handler,
+) -> Result<()> {
+    if let Some(f) = follow {
+        f.scan(&root.dir, reader);
+    }
+    watcher
+        .watch(&root.dir, RecursiveMode::Recursive)
+        .map_err(|e| anyhow!(e).context(format!("cannot watch {}", root.dir.display())))?;
+    handler.on_root_added(root);
+    Ok(())
+}
+
 /// Realtime line delivery for tracked files.
 struct Follow {
     tailer: Tailer,
@@ -140,12 +179,7 @@ struct Follow {
 }
 
 impl Follow {
-    fn start(
-        root: &Path,
-        reader: &dyn Reader,
-        checkpoint: PathBuf,
-        handler: &mut dyn Handler,
-    ) -> Self {
+    fn new(checkpoint: PathBuf, handler: &mut dyn Handler) -> Self {
         let resume = Checkpoint::load(&checkpoint).unwrap_or_else(|err| {
             handler.on_error(err.context("ignoring saved read positions"));
             Checkpoint::default()
@@ -153,21 +187,25 @@ impl Follow {
         let new_since = SystemTime::now()
             .checked_sub(BIRTH_SLACK)
             .unwrap_or(SystemTime::UNIX_EPOCH);
-        let mut tailer = Tailer::new(resume, new_since);
-        let mut dirty = HashSet::new();
-        // Existing files start at their saved position, or at their end: a
-        // restart never re-reads hundreds of MB of history.
+        Self {
+            tailer: Tailer::new(resume, new_since),
+            dirty: HashSet::new(),
+            checkpoint,
+            last_save: Instant::now(),
+        }
+    }
+
+    /// Start following the tracked files under `root`. Existing files start
+    /// at their saved position, or at their end: a restart never re-reads
+    /// hundreds of MB of history. Files born since the watcher started (a
+    /// profile created while running) are read from the start.
+    fn scan(&mut self, root: &Path, reader: &dyn Reader) {
+        let (tailer, dirty) = (&mut self.tailer, &mut self.dirty);
         scan(root, reader, &mut |path, meta| {
             if tailer.adopt(&path, &meta) {
                 dirty.insert(path);
             }
         });
-        Self {
-            tailer,
-            dirty,
-            checkpoint,
-            last_save: Instant::now(),
-        }
     }
 
     fn has_backlog(&self) -> bool {
@@ -246,7 +284,7 @@ pub fn scan(root: &Path, reader: &dyn Reader, visit: &mut dyn FnMut(PathBuf, Met
 /// Turns debounced changes into recorded events.
 struct Session<'a> {
     reader: &'a dyn Reader,
-    root: PathBuf,
+    roots: Roots,
     writer: &'a mut EventWriter,
     /// Paths recorded as existing during this session.
     known: HashSet<PathBuf>,
@@ -255,7 +293,7 @@ struct Session<'a> {
 impl Session<'_> {
     fn record(&mut self, changes: Vec<Change>, handler: &mut dyn Handler) {
         for change in changes {
-            let event = to_tracked(self.reader, &self.root, &mut self.known, change);
+            let event = to_tracked(self.reader, &self.roots, &mut self.known, change);
             if let Err(err) = self.writer.record(&event) {
                 handler.on_error(err.context(format!("recording {}", event.path.display())));
             }
@@ -277,7 +315,7 @@ fn map_kind(kind: &NotifyKind) -> Option<EventKind> {
 
 fn to_tracked(
     reader: &dyn Reader,
-    root: &Path,
+    roots: &Roots,
     known: &mut HashSet<PathBuf>,
     change: Change,
 ) -> TrackedEvent {
@@ -295,11 +333,9 @@ fn to_tracked(
         known.remove(&change.path);
     }
 
-    let project = change
-        .path
-        .strip_prefix(root)
-        .ok()
-        .and_then(|rel| reader.project_name(rel));
+    let project = roots
+        .resolve(&change.path)
+        .and_then(|(_, rel)| reader.project_name(rel));
     TrackedEvent {
         timestamp: change.timestamp,
         kind: change.seen.resolve(on_disk),

@@ -4,6 +4,7 @@ pub mod git;
 pub mod journal;
 pub mod reader;
 pub mod redact;
+pub mod roots;
 pub mod store;
 pub mod tail;
 pub mod usage;
@@ -11,7 +12,8 @@ pub mod usage_db;
 pub mod watcher;
 
 pub use filter::EventFilter;
-pub use reader::{DatabaseSource, Reader};
+pub use reader::{DatabaseSource, Reader, WatchRoot};
+pub use roots::Roots;
 pub use store::{EventKind, EventLog, EventWriter, Store, TrackedEvent};
 pub use usage::Record;
 pub use usage_db::UsageDb;

@@ -2,7 +2,7 @@ use crate::readers;
 use anyhow::{Context, Result};
 use clap::ValueEnum;
 use clioilc_core::usage_db::{GroupBy, ReportRow};
-use clioilc_core::{watcher, DatabaseSource, Reader, Store, UsageDb};
+use clioilc_core::{watcher, DatabaseSource, Reader, Roots, Store, UsageDb, WatchRoot};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -11,22 +11,29 @@ use std::time::Instant;
 /// Parses log lines with a reader and stores the records.
 pub struct Ingest<'a> {
     reader: &'a dyn Reader,
-    root: PathBuf,
+    roots: Roots,
     db: UsageDb,
     pub records: u64,
 }
 
 impl<'a> Ingest<'a> {
-    pub fn open(store: &Store, reader: &'a dyn Reader, dir: &Path) -> Result<Self> {
-        let root = dir
-            .canonicalize()
-            .with_context(|| format!("cannot read {}", dir.display()))?;
+    /// Roots are added with [`Ingest::add_root`]: a file outside every root
+    /// is stored without a project.
+    pub fn open(store: &Store, reader: &'a dyn Reader) -> Result<Self> {
         Ok(Self {
             reader,
-            root,
+            roots: Roots::new(),
             db: UsageDb::open(&store.usage_db_path())?,
             records: 0,
         })
+    }
+
+    pub fn reader_name(&self) -> &'static str {
+        self.reader.name()
+    }
+
+    pub fn add_root(&mut self, root: &WatchRoot) {
+        self.roots.add([root.clone()]);
     }
 
     pub fn line(&mut self, path: &Path, line: &[u8]) -> Result<()> {
@@ -34,13 +41,13 @@ impl<'a> Ingest<'a> {
         if records.is_empty() {
             return Ok(());
         }
-        let project = path
-            .strip_prefix(&self.root)
-            .ok()
-            .and_then(|rel| self.reader.project_name(rel));
+        let (project, profile) = match self.roots.resolve(path) {
+            Some((root, rel)) => (self.reader.project_name(rel), root.profile.as_deref()),
+            None => (None, None),
+        };
         for record in &records {
             self.db
-                .insert(self.reader.name(), project.as_deref(), record)?;
+                .insert_from(self.reader.name(), project.as_deref(), profile, record)?;
             self.records += 1;
         }
         Ok(())
@@ -152,17 +159,27 @@ pub fn import(store: &Store, reader: Option<&str>, path: Option<PathBuf>) -> Res
     if let Some(source) = reader.database() {
         return import_database(store, reader.as_ref(), source, path);
     }
-    let dir = match path {
-        Some(p) => p,
-        None => reader.default_watch_dir()?,
-    };
-    let mut ingest = Ingest::open(store, reader.as_ref(), &dir)?;
+    let wanted = watch_roots(store, reader.as_ref(), path)?;
+    let mut roots = Roots::new();
+    let found = roots.add(wanted.iter().cloned());
+    if found.is_empty() {
+        let dirs: Vec<_> = wanted.iter().map(|r| r.dir.display().to_string()).collect();
+        anyhow::bail!("cannot read {}: not found", dirs.join(", "));
+    }
+    let mut ingest = Ingest::open(store, reader.as_ref())?;
     let started = Instant::now();
 
     let mut files = Vec::new();
-    watcher::scan(&ingest.root.clone(), reader.as_ref(), &mut |p, _| {
-        files.push(p)
-    });
+    for root in &found {
+        eprintln!(
+            "[{}] reading {}{}",
+            reader.name(),
+            root.dir.display(),
+            profile_note(root)
+        );
+        ingest.add_root(root);
+        watcher::scan(&root.dir, reader.as_ref(), &mut |p, _| files.push(p));
+    }
     files.sort();
 
     let (mut bytes, mut lines) = (0u64, 0u64);
@@ -212,11 +229,96 @@ pub fn import(store: &Store, reader: Option<&str>, path: Option<PathBuf>) -> Res
     Ok(())
 }
 
+/// The folders to read for `reader`: `path` alone when given, else every
+/// profile the reader finds plus the ones listed in `<data dir>/watch-dirs`.
+pub fn watch_roots(
+    store: &Store,
+    reader: &dyn Reader,
+    path: Option<PathBuf>,
+) -> Result<Vec<WatchRoot>> {
+    match path {
+        Some(dir) => Ok(vec![WatchRoot::new(dir, None)]),
+        None => reader.watch_roots(&extra_dirs(store, reader.name())),
+    }
+}
+
+/// File listing more folders to watch, one `<reader> <folder>` per line.
+pub fn watch_dirs_file(store: &Store) -> PathBuf {
+    store.data_dir().join("watch-dirs")
+}
+
+/// Folders listed for `reader` in [`watch_dirs_file`]. Read on every
+/// lookup, so `watch` picks up an edit without a restart.
+pub fn extra_dirs(store: &Store, reader: &str) -> Vec<PathBuf> {
+    let Ok(text) = std::fs::read_to_string(watch_dirs_file(store)) else {
+        return Vec::new();
+    };
+    parse_watch_dirs(&text, reader, clioilc_core::home_dir().ok().as_deref())
+}
+
+fn parse_watch_dirs(text: &str, reader: &str, home: Option<&Path>) -> Vec<PathBuf> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| {
+            let (name, dir) = l.split_once(char::is_whitespace)?;
+            (name == reader).then(|| dir.trim())
+        })
+        .map(|dir| match (dir.strip_prefix("~/"), home) {
+            (Some(rest), Some(home)) => home.join(rest),
+            _ => PathBuf::from(dir),
+        })
+        .collect()
+}
+
+/// ` (profile work)`, or nothing for the default location.
+pub fn profile_note(root: &WatchRoot) -> String {
+    root.profile
+        .as_deref()
+        .map(|p| format!(" (profile {p})"))
+        .unwrap_or_default()
+}
+
+/// `clioilc profiles`: the folders `watch` reads for a reader, by profile.
+pub fn profiles(store: &Store, reader: Option<&str>) -> Result<()> {
+    let reader = readers::find(reader)?;
+    if let Some(source) = reader.database() {
+        println!(
+            "{}  {}  (database)",
+            reader.name(),
+            source.path()?.display()
+        );
+        return Ok(());
+    }
+    let mut roots = Roots::new();
+    for root in watch_roots(store, reader.as_ref(), None)? {
+        let label = root.profile.clone().unwrap_or_else(|| "default".into());
+        let status = if roots.add([root.clone()]).is_empty() {
+            if root.dir.is_dir() {
+                "duplicate"
+            } else {
+                "not found"
+            }
+        } else {
+            "watched"
+        };
+        println!("{label:<12} {status:<10} {}", root.dir.display());
+    }
+    eprintln!(
+        "more folders: add `{} <folder>` lines to {}",
+        reader.name(),
+        watch_dirs_file(store).display()
+    );
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum By {
     Model,
     Project,
     Day,
+    /// Config profile, e.g. `~/.claude-work` -> `work`
+    Profile,
 }
 
 pub fn report(store: &Store, by: By) -> Result<()> {
@@ -225,6 +327,7 @@ pub fn report(store: &Store, by: By) -> Result<()> {
         By::Model => GroupBy::Model,
         By::Project => GroupBy::Project,
         By::Day => GroupBy::Day,
+        By::Profile => GroupBy::Profile,
     })?;
     if rows.is_empty() {
         eprintln!("no usage recorded yet: run `clioilc usage import` or `clioilc watch`");
@@ -319,4 +422,21 @@ fn thousands(n: u64) -> String {
         out.push(ch);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_watch_dirs() {
+        let text = "# extra profiles\nclaude ~/work/claude-acme\n\ncodex /x/codex\nclaude   /opt/claude-team \nbogus\n";
+        assert_eq!(
+            parse_watch_dirs(text, "claude", Some(Path::new("/home/me"))),
+            vec![
+                PathBuf::from("/home/me/work/claude-acme"),
+                PathBuf::from("/opt/claude-team")
+            ]
+        );
+    }
 }
