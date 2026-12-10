@@ -61,7 +61,8 @@ CREATE TABLE IF NOT EXISTS messages (
     synced_at          TEXT,
     cache_write_5m_tokens INTEGER,         -- split of cache_write_tokens, if known
     cache_write_1h_tokens INTEGER,
-    speed              TEXT               -- 'standard', 'fast', ... if known
+    speed              TEXT,              -- 'standard', 'fast', ... if known
+    profile_id         TEXT               -- hash of the config profile (e.g. 'work'); NULL = default
 );
 CREATE INDEX IF NOT EXISTS messages_unsynced ON messages(synced_at) WHERE synced_at IS NULL;
 CREATE INDEX IF NOT EXISTS messages_ts ON messages(ts);
@@ -81,6 +82,11 @@ CREATE INDEX IF NOT EXISTS tool_calls_message ON tool_calls(message_id);
 CREATE TABLE IF NOT EXISTS private_projects (
     project_id TEXT PRIMARY KEY,      -- messages.project_id
     name       TEXT NOT NULL,         -- e.g. -Volumes-SSD1-Private-app
+    synced_at  TEXT
+);
+CREATE TABLE IF NOT EXISTS private_profiles (
+    profile_id TEXT PRIMARY KEY,      -- messages.profile_id
+    name       TEXT NOT NULL,         -- e.g. work, for ~/.claude-work
     synced_at  TEXT
 );
 CREATE TABLE IF NOT EXISTS private_prompts (
@@ -145,6 +151,7 @@ CREATE TABLE IF NOT EXISTS team_sync (
 pub const PUBLIC_TABLES: &[&str] = &["messages", "tool_calls"];
 pub const PRIVATE_TABLES: &[&str] = &[
     "private_projects",
+    "private_profiles",
     "private_prompts",
     "private_blocks",
     "private_tool_calls",
@@ -239,6 +246,8 @@ pub enum GroupBy {
     Model,
     Project,
     Day,
+    /// Config profile, e.g. `~/.claude-work` -> `work`.
+    Profile,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -315,6 +324,18 @@ impl UsageDb {
     /// would corrupt the data is skipped, and broken rules are counted (see
     /// [`UsageDb::take_contract`]).
     pub fn insert(&mut self, tool: &str, project: Option<&str>, record: &Record) -> Result<()> {
+        self.insert_from(tool, project, None, record)
+    }
+
+    /// [`UsageDb::insert`] for a record read from a config profile's logs
+    /// (`None`: the tool's default location).
+    pub fn insert_from(
+        &mut self,
+        tool: &str,
+        project: Option<&str>,
+        profile: Option<&str>,
+        record: &Record,
+    ) -> Result<()> {
         let problems = contract::check(tool, project, record, Utc::now());
         if self.contract.add(&problems) {
             return Ok(());
@@ -325,7 +346,21 @@ impl UsageDb {
         }
         let project = project.unwrap_or("-");
         match record {
-            Record::Message(m) => self.insert_message(tool, project, m),
+            Record::Message(m) => {
+                self.insert_message(tool, project, m)?;
+                if let Some(profile) = profile {
+                    let profile_id = self.insert_profile(profile)?;
+                    let id = self.hash("message", &m.id);
+                    // Sent again only when the profile is new to the row.
+                    self.conn
+                        .prepare_cached(
+                            "UPDATE messages SET profile_id = ?2, synced_at = NULL
+                             WHERE id = ?1 AND profile_id IS NOT ?2",
+                        )?
+                        .execute(params![id, profile_id])?;
+                }
+                Ok(())
+            }
             Record::ToolResult(r) => self.insert_tool_result(r),
             Record::Prompt(p) => self.insert_prompt(project, p),
         }
@@ -599,6 +634,19 @@ impl UsageDb {
         Ok(())
     }
 
+    /// Returns the hashed profile id, recording its real name privately (a
+    /// profile name may name a client, like a project name).
+    fn insert_profile(&mut self, profile: &str) -> Result<String> {
+        let name = truncate_plain(profile, 64);
+        let profile_id = self.hash("profile", name);
+        self.conn
+            .prepare_cached(
+                "INSERT OR IGNORE INTO private_profiles (profile_id, name) VALUES (?1, ?2)",
+            )?
+            .execute(params![profile_id, name])?;
+        Ok(profile_id)
+    }
+
     /// Returns the hashed project id, recording its real name privately.
     fn insert_project(&mut self, project: &str) -> Result<String> {
         let project_id = self.hash("project", project);
@@ -618,6 +666,7 @@ impl UsageDb {
             GroupBy::Model => "m.model",
             GroupBy::Project => "coalesce(p.name, m.project_id)",
             GroupBy::Day => "substr(m.ts, 1, 10)",
+            GroupBy::Profile => "coalesce(pf.name, 'default')",
         };
         let sql = format!(
             "WITH tc AS (
@@ -630,6 +679,7 @@ impl UsageDb {
              FROM messages m
              LEFT JOIN tc ON tc.message_id = m.id
              LEFT JOIN private_projects p ON p.project_id = m.project_id
+             LEFT JOIN private_profiles pf ON pf.profile_id = m.profile_id
              GROUP BY k ORDER BY {order}",
             order = if by == GroupBy::Day {
                 "k"
@@ -1133,6 +1183,9 @@ pub struct SyncMessage {
     pub cache_write_1h_tokens: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speed: Option<String>,
+    /// Config profile (hash); absent for the tool's default location.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1156,7 +1209,7 @@ pub struct TeamCandidate {
 /// (by the server or, end-to-end, by the client).
 #[derive(Debug)]
 pub struct SyncPrivate {
-    /// `project`, `prompt`, `block`, `tool_call` or `work_item`.
+    /// `project`, `profile`, `prompt`, `block`, `tool_call` or `work_item`.
     pub kind: &'static str,
     pub id: String,
     pub ts: Option<String>,
@@ -1175,7 +1228,8 @@ fn read_claimed(conn: &Connection) -> Result<SyncBatch> {
     let mut stmt = conn.prepare(&format!(
         "SELECT id, tool, project_id, session_id, is_subagent, ts, model, status, input_tokens,
                 cache_write_tokens, cache_read_tokens, output_tokens,
-                cache_write_5m_tokens, cache_write_1h_tokens, speed FROM messages {claimed}"
+                cache_write_5m_tokens, cache_write_1h_tokens, speed, profile_id
+         FROM messages {claimed}"
     ))?;
     batch.messages = stmt
         .query_map([], |r| {
@@ -1195,6 +1249,7 @@ fn read_claimed(conn: &Connection) -> Result<SyncBatch> {
                 cache_write_5m_tokens: r.get(12)?,
                 cache_write_1h_tokens: r.get(13)?,
                 speed: r.get(14)?,
+                profile_id: r.get(15)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -1230,6 +1285,18 @@ fn read_claimed(conn: &Connection) -> Result<SyncBatch> {
                 id: r.get(0)?,
                 ts: None,
                 project_id: Some(r.get(0)?),
+                data: json!({ "name": r.get::<_, String>(1)? }),
+            })
+        },
+    )?;
+    push(
+        "SELECT p.profile_id, p.name FROM private_profiles p",
+        &|r| {
+            Ok(SyncPrivate {
+                kind: "profile",
+                id: r.get(0)?,
+                ts: None,
+                project_id: None,
                 data: json!({ "name": r.get::<_, String>(1)? }),
             })
         },
@@ -1305,6 +1372,7 @@ const MIGRATIONS: &[(&str, &str, &str)] = &[
     ("messages", "cache_write_5m_tokens", "INTEGER"),
     ("messages", "cache_write_1h_tokens", "INTEGER"),
     ("messages", "speed", "TEXT"),
+    ("messages", "profile_id", "TEXT"),
     ("private_tool_calls", "commits", "TEXT"),
     ("private_tool_calls", "git_dirs", "TEXT"),
     ("private_tool_calls", "result_ts", "TEXT"),
@@ -1325,6 +1393,16 @@ const GIT_DIRS_VERSION: i64 = 5;
 
 fn migrate(conn: &Connection) -> Result<()> {
     migrate_columns(conn)?;
+    // A build of 2026-12-10 stored the profile name in `messages.profile`
+    // (local only); it is `profile_id` + private_profiles now.
+    let old_profile: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('messages') WHERE name = 'profile')",
+        [],
+        |r| r.get(0),
+    )?;
+    if old_profile {
+        conn.execute_batch("ALTER TABLE messages DROP COLUMN profile")?;
+    }
     // Servers before 2026-11-21 dropped commit sizes (files, insertions,
     // deletions) of server-mode accounts: send the rows carrying them again,
     // once (uploads are idempotent).
@@ -1499,6 +1577,56 @@ mod tests {
 
     fn at(secs: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 11, 20, 1, 0, secs).unwrap()
+    }
+
+    #[test]
+    fn profiles_are_hashed_reported_and_synced() {
+        let mut db = db();
+        db.insert("claude", Some("p"), &message("m1", "l1", 5, "", &[]))
+            .unwrap();
+        db.insert_from(
+            "claude",
+            Some("p"),
+            Some("work"),
+            &message("m2", "l2", 7, "", &[]),
+        )
+        .unwrap();
+        db.commit().unwrap();
+
+        let keys: Vec<_> = db
+            .report(GroupBy::Profile)
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.key, r.usage.output))
+            .collect();
+        assert_eq!(keys, vec![("work".into(), 7), ("default".into(), 5)]);
+
+        let batch = db.sync_claim(1000).unwrap();
+        let work = db.hash("profile", "work");
+        let sent: Vec<_> = batch
+            .messages
+            .iter()
+            .map(|m| m.profile_id.clone())
+            .collect();
+        assert!(sent.contains(&None) && sent.contains(&Some(work.clone())));
+        let profile = batch.private.iter().find(|p| p.kind == "profile").unwrap();
+        assert_eq!(
+            (profile.id.as_str(), &profile.data["name"]),
+            (work.as_str(), &serde_json::json!("work"))
+        );
+        assert_eq!(profile.project_id, None);
+        db.sync_finish(true, at(9)).unwrap();
+
+        // Read again (e.g. `usage import`): nothing to resend.
+        db.insert_from(
+            "claude",
+            Some("p"),
+            Some("work"),
+            &message("m2", "l2", 7, "", &[]),
+        )
+        .unwrap();
+        db.commit().unwrap();
+        assert_eq!(db.sync_claim(1000).unwrap().len(), 0);
     }
 
     #[test]

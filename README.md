@@ -91,17 +91,41 @@ Memantau direktori sebuah reader secara rekursif:
 - membaca setiap baris baru dan menyimpan token usage ke `usage.db` (lihat [`usage`](#usage)).
 
 ```sh
-cargo run -q --release -- watch                    # reader pertama (claude): ~/.claude/projects
+cargo run -q --release -- watch                    # reader pertama (claude): semua profil, lihat di bawah
 cargo run -q --release -- watch --reader gemini    # ~/.gemini
-cargo run -q --release -- watch --path ~/lain      # direktori lain, tetap pakai aturan reader claude
+cargo run -q --release -- watch --path ~/lain      # hanya direktori ini, tetap pakai aturan reader claude
 ```
 
 | Opsi | Keterangan |
 |---|---|
 | `--reader <NAMA>` | `claude` (default) atau `gemini` |
-| `--path <DIR>` | Ganti direktori yang dipantau |
+| `--path <DIR>` | Pantau hanya direktori ini (bukan semua profil) |
 | `--follow` | Juga cetak baris baru ke stdout (lihat di bawah) |
 
+- **Banyak profil Claude.** Satu watcher memantau `projects/` dari setiap profil sekaligus:
+  `~/.claude` (profil `default`), setiap folder `~/.claude-<nama>` / `~/.claude.<nama>` /
+  `~/.claude_<nama>` (profil `<nama>`), `$CLAUDE_CONFIG_DIR` kalau di-set, dan folder yang
+  ditulis di `<data dir>/watch-dirs`. Service berjalan tanpa env shell, jadi profil dicari
+  lewat nama foldernya, bukan hanya lewat variabel itu. Symlink ke profil lain dibaca sekali.
+  Daftar profil dicek ulang setiap 30 detik: profil yang dibuat saat `watch` berjalan ikut
+  dipantau tanpa restart. Lihat hasilnya dengan `clioilc profiles`:
+
+  ```text
+  default      watched    /Users/me/.claude/projects
+  work         watched    /Users/me/.claude-work/projects
+  personal     not found  /Users/me/.claude-personal/projects
+  ```
+
+  Profil di luar home folder: tambahkan satu baris per folder ke `~/.clioilc/watch-dirs`
+  (folder profil atau folder `projects`-nya; `#` untuk komentar):
+
+  ```text
+  claude ~/work/claude-acme
+  claude /opt/claude-team
+  ```
+
+  Label profil disimpan per pesan (lokal saja, tidak di-sync) dan bisa dilihat dengan
+  `usage report --by profile`.
 - Hanya file dengan ekstensi yang dilacak reader yang diproses (`.json` dan `.jsonl` untuk
   `claude` dan `gemini`).
 - Event di-*debounce*: rentetan tulisan ke satu file dicatat sebagai **satu** event setelah
@@ -176,6 +200,7 @@ cargo run -q --release -- watch
 cargo run -q --release -- usage report               # per model (default)
 cargo run -q --release -- usage report --by project
 cargo run -q --release -- usage report --by day
+cargo run -q --release -- usage report --by profile   # per profil Claude (default, work, ...)
 ```
 
 Contoh output:
@@ -199,7 +224,7 @@ not yet synced: 2200 message(s), 2378 tool call(s)
 | Opsi `import` | Keterangan |
 |---|---|
 | `--reader <NAMA>` | reader yang dipakai (saat ini hanya `claude` yang punya parser) |
-| `--path <DIR>` | impor dari direktori lain |
+| `--path <DIR>` | impor hanya dari direktori ini (default: semua profil, seperti `watch`) |
 
 Catatan:
 
@@ -928,7 +953,8 @@ Kasus khusus:
 ```
 Cargo.toml            workspace: versi, edition, dan dependency bersama
 core/                 clioilc-core: trait Reader, Store, watcher, tail
-  src/reader.rs       trait Reader (name, default_watch_dir, extensions, project_name)
+  src/reader.rs       trait Reader (name, default_watch_dir, watch_roots, extensions, project_name)
+  src/roots.rs        kumpulan folder yang dipantau (kanonik, tanpa duplikat, resolve per path)
                       dan DatabaseSource untuk tool yang menyimpan riwayat di database
   src/watcher.rs      loop notify, debounce event, integrasi --follow
   src/tail.rs         pembaca baris inkremental + checkpoint
@@ -938,7 +964,7 @@ core/                 clioilc-core: trait Reader, Store, watcher, tail
   src/contract.rs     kontrak reader: aturan yang diperiksa sebelum record disimpan
   src/usage_db.rs     SQLite tiga tingkat: hash, sanitasi, dedupe, report, activity
   src/redact.rs       sensor rahasia untuk teks privat
-readers/claude/       reader ~/.claude/projects (project = folder pertama) + parser log
+readers/claude/       reader ~/.claude*/projects per profil (project = folder pertama) + parser log
 readers/gemini/       reader ~/.gemini
 readers/devin/        reader Devin CLI: membaca sessions.db (SQLite) read-only per row_id
 readers/opencode/     reader opencode: membaca opencode.db (SQLite) read-only per time_updated
